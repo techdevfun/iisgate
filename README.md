@@ -88,10 +88,22 @@ of that tag combination in the shipped stage (directly or through an
 inherited stage alias) is AT-RISK, while removing a different KB
 does not negate it and reinstalling the exact KB restores PATCHED. A
 downloaded or copied package file only counts while it is still bound
-to that KB: if a later COPY or download overwrites the file, the
-binding is gone, and a directory COPY or ADD deletes every binding
-under its destination directory. An error-masked install (for example
-`wusa ... || exit 0`) or a conditional install (for example gated on
+to that KB: if a later COPY, download (including a .NET WebClient
+`DownloadFile`) or archive extraction (including `7z x -o<dest>`)
+overwrites the file, the binding is gone, and a directory COPY or ADD
+deletes every binding under its destination directory. ARG and ENV
+literals declared in the stage are substituted when a COPY/ADD
+destination, WORKDIR or RUN path is judged, so `COPY evil/ ${APP}/`
+with `ARG APP=C:\app` deletes the bindings under `C:\app`; a
+destination written through a variable that cannot be derived from
+the stage deletes every binding, because it may land anywhere.
+Heredoc bodies (`RUN <<EOF`) are analyzed as commands for
+uninstalls, classic features and overwrites, a COPY heredoc
+overwrites its destination, and a heredoc that cannot be analyzed
+(unterminated, or run by a non-shell interpreter) blocks a safe
+verdict; an install inside a heredoc is never positive evidence. An
+error-masked install (for example `wusa ... || exit 0`) or a
+conditional install (for example gated on
 `if exist`) is not positive evidence, because the build can succeed
 without the KB landing. A pending reboot after the KB is AT-RISK,
 because the fix is not live yet. Evidence that contradicts itself or

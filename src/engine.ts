@@ -108,6 +108,19 @@ export interface DockerfileStage {
    * `|| exit 0`) or conditional, so the install is not proven.
    */
   unprovenKbs: string[];
+  /**
+   * A heredoc in this stage could not be analyzed (unterminated, or
+   * run by an interpreter whose body is not shell commands), so a
+   * safe verdict for the shipped stage is unproven.
+   */
+  heredocUnproven: boolean;
+}
+
+interface StageVar {
+  /** Literal value, or null when it cannot be derived in the stage. */
+  value: string | null;
+  /** ENV values persist into a stage that inherits this one; ARG do not. */
+  env: boolean;
 }
 
 interface StageState {
@@ -115,25 +128,102 @@ interface StageState {
   /** Normalized package-file path -> KB id that file currently carries. */
   fileKbs: Map<string, string>;
   workdir: string;
+  /** WORKDIR named a variable that cannot be derived: relative paths
+   *  may land anywhere, so they prove nothing and clear bindings. */
+  workdirUnknown: boolean;
+  /** ARG/ENV literals declared so far in this stage. */
+  vars: Map<string, StageVar>;
+  /** True after SHELL ["powershell", ...]; the default shell is cmd. */
+  shellPowershell: boolean;
 }
 
-function logicalLines(content: string): Array<{ text: string; line: number }> {
-  const out: Array<{ text: string; line: number }> = [];
-  let current = "";
-  let startLine = 1;
-  content.split(/\r?\n/).forEach((raw, idx) => {
-    const line = raw.trim();
-    if (line.startsWith("#")) return;
-    if (current === "") startLine = idx + 1;
-    if (line.endsWith("\\") || line.endsWith("`")) {
-      current += line.slice(0, -1) + " ";
-    } else {
-      current += line;
-      if (current !== "") out.push({ text: current, line: startLine });
-      current = "";
+interface Heredoc {
+  delimiter: string;
+  body: string[];
+  /** Quoted delimiter (<<"EOF"): no variable expansion in the body. */
+  quoted: boolean;
+  terminated: boolean;
+}
+
+interface LogicalLine {
+  text: string;
+  line: number;
+  heredocs: Heredoc[];
+}
+
+/** Heredoc markers (<<EOF, <<-EOF, <<"EOF") outside quotes in a line. */
+function heredocMarkers(
+  text: string,
+): Array<{ delimiter: string; quoted: boolean }> {
+  const markers: Array<{ delimiter: string; quoted: boolean }> = [];
+  let quote: string | null = null;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i] ?? "";
+    if (quote) {
+      if (ch === quote) quote = null;
+      continue;
     }
-  });
-  if (current !== "") out.push({ text: current, line: startLine });
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch !== "<" || text[i + 1] !== "<" || text[i + 2] === "<") continue;
+    const m = text
+      .slice(i)
+      .match(/^<<-?\s*(["']?)([A-Za-z_][A-Za-z0-9_]*)\1(?![A-Za-z0-9_])/);
+    if (m?.[2]) {
+      markers.push({ delimiter: m[2], quoted: (m[1] ?? "") !== "" });
+      i += m[0].length - 1;
+    }
+  }
+  return markers;
+}
+
+function logicalLines(content: string): LogicalLine[] {
+  const rawLines = content.split(/\r?\n/);
+  const out: LogicalLine[] = [];
+  let i = 0;
+  while (i < rawLines.length) {
+    const first = (rawLines[i] ?? "").trim();
+    if (first === "" || first.startsWith("#")) {
+      i += 1;
+      continue;
+    }
+    const startLine = i + 1;
+    let current = "";
+    // Join continuation lines; comment lines inside a continuation
+    // are dropped, as before.
+    while (i < rawLines.length) {
+      const line = (rawLines[i] ?? "").trim();
+      i += 1;
+      if (line.startsWith("#")) continue;
+      if (line.endsWith("\\") || line.endsWith("`")) {
+        current += line.slice(0, -1) + " ";
+      } else {
+        current += line;
+        break;
+      }
+    }
+    if (current === "") continue;
+    // A heredoc body is never instructions: consume it here so a
+    // body line like FROM or COPY cannot pose as a Dockerfile line.
+    const heredocs: Heredoc[] = [];
+    for (const marker of heredocMarkers(current)) {
+      const body: string[] = [];
+      let terminated = false;
+      while (i < rawLines.length) {
+        const raw = rawLines[i] ?? "";
+        i += 1;
+        if (raw.trim() === marker.delimiter) {
+          terminated = true;
+          break;
+        }
+        body.push(raw);
+      }
+      heredocs.push({ ...marker, body, terminated });
+    }
+    out.push({ text: current, line: startLine, heredocs });
+  }
   return out;
 }
 
@@ -261,9 +351,109 @@ function normalizePath(raw: string, workdir: string): string {
   return prefix + segments.join("/");
 }
 
+/**
+ * A variable reference that survived expansion cannot be derived
+ * from ARG/ENV literals in the stage. A destination written through
+ * such a variable may be anywhere, so it clears every binding
+ * instead of posing as an unrelated path. PowerShell constants
+ * ($null, $true, $false) are not variables.
+ */
+function hasUnresolvedVar(text: string): boolean {
+  const stripped = text.replace(/\$(?:null|true|false)\b/gi, "");
+  return (
+    /\$\{?[A-Za-z_]/.test(stripped) ||
+    /\$env:/i.test(stripped) ||
+    /%[A-Za-z_][A-Za-z0-9_]*%/.test(stripped)
+  );
+}
+
+function lookupVar(
+  vars: Map<string, StageVar>,
+  name: string,
+  caseInsensitive: boolean,
+): StageVar | undefined {
+  const exact = vars.get(name);
+  if (exact || !caseInsensitive) return exact;
+  for (const [key, value] of vars) {
+    if (key.toLowerCase() === name.toLowerCase()) return value;
+  }
+  return undefined;
+}
+
+/**
+ * Expand Dockerfile-level $VAR and ${VAR} references from ARG/ENV
+ * literals declared in the stage. Docker substitution is exact-case.
+ * ${VAR:-default} and ${VAR-default} fall back to the literal
+ * default; other modifiers, and variables with no derivable literal
+ * value, are left in place so hasUnresolvedVar can treat any
+ * destination through them conservatively.
+ */
+function expandDockerVars(vars: Map<string, StageVar>, text: string): string {
+  return text.replace(
+    /\$\{([A-Za-z_][A-Za-z0-9_]*)([^}]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g,
+    (whole, braced: string | undefined, modifier: string, plain) => {
+      const name = braced ?? (plain as string);
+      if (/^(null|true|false)$/i.test(name)) return whole;
+      const entry = lookupVar(vars, name, false);
+      const value = entry?.value ?? null;
+      if (braced !== undefined && modifier !== "") {
+        const fallback = modifier.match(/^(:-|-)([\s\S]*)$/);
+        if (fallback) {
+          if (value !== null && (value !== "" || fallback[1] === "-")) {
+            return value;
+          }
+          if (value === "" || entry === undefined) {
+            return expandDockerVars(vars, fallback[2] ?? "");
+          }
+          return whole;
+        }
+        return whole;
+      }
+      return value ?? whole;
+    },
+  );
+}
+
+/**
+ * Expand shell-level references in a RUN segment: %VAR% under cmd
+ * (the default Windows shell) and $env:VAR under PowerShell. Shell
+ * variable names are case-insensitive on Windows. A reference with
+ * no derivable literal is left in place for conservative handling.
+ */
+function expandShellVars(
+  state: StageState,
+  text: string,
+  shell: "cmd" | "powershell" | "other",
+): string {
+  if (shell === "cmd") {
+    return text.replace(/%([A-Za-z_][A-Za-z0-9_]*)%/g, (whole, name) => {
+      return lookupVar(state.vars, name as string, true)?.value ?? whole;
+    });
+  }
+  if (shell === "powershell") {
+    return text.replace(/\$env:([A-Za-z_][A-Za-z0-9_]*)/gi, (whole, name) => {
+      return lookupVar(state.vars, name as string, true)?.value ?? whole;
+    });
+  }
+  return text;
+}
+
+function isRelativePath(raw: string): boolean {
+  const path = stripQuotes(raw.trim()).replace(/\\/g, "/");
+  return !/^[a-z]:\//i.test(path) && !path.startsWith("/");
+}
+
 function recordOverwritten(state: StageState, kb: string): void {
   if (!state.stage.overwrittenKbs.includes(kb)) {
     state.stage.overwrittenKbs.push(kb);
+  }
+}
+
+/** Delete every binding: the write destination may be anywhere. */
+function clearAllBindings(state: StageState): void {
+  for (const [key, bound] of [...state.fileKbs]) {
+    recordOverwritten(state, bound);
+    state.fileKbs.delete(key);
   }
 }
 
@@ -281,11 +471,16 @@ function setBinding(
   if (target === "" || /^\$null$/i.test(target) || target === "/dev/null") {
     return;
   }
-  if (/[*?]/.test(target)) {
-    for (const [key, bound] of [...state.fileKbs]) {
-      recordOverwritten(state, bound);
-      state.fileKbs.delete(key);
-    }
+  if (
+    /[*?]/.test(target) ||
+    hasUnresolvedVar(target) ||
+    (state.workdirUnknown && isRelativePath(target))
+  ) {
+    // A wildcard, a destination through a variable that cannot be
+    // derived, or a relative destination under an unknown WORKDIR
+    // may land on any bound file: no binding stays proven, and the
+    // write itself binds nothing.
+    clearAllBindings(state);
     return;
   }
   const key = normalizePath(target, state.workdir);
@@ -299,6 +494,12 @@ function setBinding(
 }
 
 function lookupBinding(state: StageState, fileRaw: string): string | undefined {
+  if (
+    hasUnresolvedVar(fileRaw) ||
+    (state.workdirUnknown && isRelativePath(fileRaw))
+  ) {
+    return undefined;
+  }
   return state.fileKbs.get(normalizePath(fileRaw, state.workdir));
 }
 
@@ -309,6 +510,13 @@ function lookupBinding(state: StageState, fileRaw: string): string | undefined {
  * binding under it stays proven.
  */
 function clearBindingsUnder(state: StageState, destRaw: string): void {
+  if (
+    hasUnresolvedVar(destRaw) ||
+    (state.workdirUnknown && isRelativePath(destRaw))
+  ) {
+    clearAllBindings(state);
+    return;
+  }
   const dest = normalizePath(destRaw, state.workdir);
   for (const [key, bound] of [...state.fileKbs]) {
     if (
@@ -380,6 +588,71 @@ function processFileWrite(
   const redirect = segment.match(/(?:^|\s)>>?\s*["']?([^\s"';|&]+)/);
   const isEcho = ECHO_TOKEN.test(segment);
 
+  // .NET WebClient download: DownloadFile(source, destination) is
+  // the classic Windows idiom; the destination is the second
+  // argument and overwriting a bound file deletes its binding.
+  const webClient = segment.match(/downloadfile(?:async)?\s*\(([^)]*)\)/i);
+  if (webClient?.[1] !== undefined) {
+    const args: string[] = [];
+    let current = "";
+    let quote: string | null = null;
+    for (const ch of webClient[1]) {
+      if (quote) {
+        if (ch === quote) quote = null;
+        else current += ch;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        continue;
+      }
+      if (ch === ",") {
+        args.push(current.trim());
+        current = "";
+        continue;
+      }
+      current += ch;
+    }
+    args.push(current.trim());
+    const source = args[0] ?? "";
+    const target = args[1] ?? "";
+    if (target !== "") {
+      setBinding(state, target, writeUnproven ? null : kbInText(source));
+    } else {
+      // A download whose destination cannot be parsed may land on
+      // any bound file.
+      clearAllBindings(state);
+    }
+    return true;
+  }
+
+  // Direct .NET file writes overwrite their first-argument path.
+  const dotNetWrite = segment.match(
+    /writeall(?:bytes|text|lines)\s*\(\s*["']([^"']+)["']/i,
+  );
+  if (dotNetWrite?.[1]) {
+    setBinding(state, dotNetWrite[1], null);
+    return true;
+  }
+
+  // aria2c writes -o <file> inside -d <dir> (default: workdir).
+  if (/\baria2c(\.exe)?\b/i.test(segment)) {
+    const dirFlag = segment.match(/(?:--dir(?:=|\s+)|-d\s+)["']?([^\s"';]+)/i);
+    const outFlag = segment.match(/(?:--out(?:=|\s+)|-o\s+)["']?([^\s"';]+)/i);
+    const url = segment.match(/https?:\/\/[^\s"';]+/i)?.[0];
+    const file = outFlag?.[1] ?? (url ? baseName(url) : null);
+    if (file) {
+      const target = dirFlag?.[1]
+        ? dirFlag[1].replace(/[\\/]?$/, "/") + file
+        : file;
+      const sourcePart = url ?? segment.replace(target, "");
+      setBinding(state, target, writeUnproven ? null : kbInText(sourcePart));
+      return true;
+    }
+    clearAllBindings(state);
+    return true;
+  }
+
   const downloadVerb =
     /\b(invoke-webrequest|invoke-restmethod|iwr|curl(\.exe)?|wget(\.exe)?|start-bitstransfer|bitsadmin|certutil(\.exe)?)\b/i;
   if (downloadVerb.test(segment)) {
@@ -420,6 +693,40 @@ function processFileWrite(
       /(?:-destinationpath|-destination|-d|-C)\s+["']?([^\s"';]+)/i,
     );
     clearBindingsUnder(state, destFlag?.[1] ?? state.workdir);
+    return true;
+  }
+  // 7z/7za extract (x/e) into -o<dest> (default: workdir); creating
+  // or updating an archive (a/u) overwrites the archive file itself.
+  const sevenZip = segment.match(
+    /(?:^|[\s"'])(?:[^\s"']*[\\/])?7z[ar]?(\.exe)?\s+([a-z])\b/i,
+  );
+  if (sevenZip?.[2]) {
+    const verb = sevenZip[2].toLowerCase();
+    if (verb === "x" || verb === "e") {
+      const outFlag = segment.match(/-o\s*["']?([^\s"';]+)/i);
+      clearBindingsUnder(state, outFlag?.[1] ?? state.workdir);
+      return true;
+    }
+    if (verb === "a" || verb === "u") {
+      const positional = tokenize(segment).filter(
+        (t) => !t.startsWith("-") && !/^7z/i.test(baseName(t)),
+      );
+      const archive = positional[1] ?? positional[0];
+      if (archive) setBinding(state, archive, null);
+      else clearAllBindings(state);
+      return true;
+    }
+  }
+  // unrar extract (x/e) writes under its last positional argument.
+  if (/(?:^|[\s"'])(?:[^\s"']*[\\/])?unrar(\.exe)?\s+[xe]\b/i.test(segment)) {
+    const positional = tokenize(segment).filter(
+      (t) => !t.startsWith("-") && !/^unrar/i.test(baseName(t)),
+    );
+    const dest = positional[positional.length - 1];
+    clearBindingsUnder(
+      state,
+      positional.length >= 3 && dest ? dest : state.workdir,
+    );
     return true;
   }
 
@@ -523,6 +830,15 @@ interface SegmentContext {
   installUnproven: boolean;
   /** A file write here may never have run (conditional / `||` fallback). */
   writeUnproven: boolean;
+  /**
+   * Heredoc body: analyzed as commands for negation, classic
+   * features and overwrites, but a heredoc install is never
+   * positive evidence (the body may be text being written to a
+   * file rather than commands that ran).
+   */
+  heredoc?: boolean;
+  /** Shell whose variable syntax applies to this segment. */
+  shell?: "cmd" | "powershell" | "other";
 }
 
 const PROVEN: SegmentContext = {
@@ -571,6 +887,8 @@ function processChain(
         separatorMask ||
         conditionalGate,
       writeUnproven: inherited.writeUnproven || orFallback || conditionalGate,
+      heredoc: inherited.heredoc,
+      shell: inherited.shell,
     });
   });
 }
@@ -590,6 +908,12 @@ function processSegment(
   let segment = segmentRaw.trim();
   if (segment === "") return;
 
+  // Shell-level variables (%VAR% under cmd, $env:VAR under
+  // PowerShell) resolve from ARG/ENV literals, like Dockerfile
+  // substitution already applied to the instruction.
+  const shell = ctx.shell ?? (state.shellPowershell ? "powershell" : "cmd");
+  segment = expandShellVars(state, segment, shell);
+
   // Unwrap powershell/cmd wrappers so inner commands keep their order.
   const wrapper = segment.match(
     /^(?:powershell|pwsh)(\.exe)?\b[^"']*-(?:command|c)\s+(.*)$/i,
@@ -599,7 +923,10 @@ function processSegment(
   if (inner !== undefined) {
     const quoted = inner.match(/^"([\s\S]*)"$/) ?? inner.match(/^'([\s\S]*)'$/);
     const body = quoted?.[1] ?? inner;
-    processChain(state, body, ctx);
+    processChain(state, body, {
+      ...ctx,
+      shell: wrapper ? "powershell" : "cmd",
+    });
     return;
   }
 
@@ -611,7 +938,7 @@ function processSegment(
     /\bcatch\b/i.test(segment) ||
     /-erroraction\s+silentlycontinue/i.test(segment)
   ) {
-    ctx = { installUnproven: true, writeUnproven: true };
+    ctx = { ...ctx, installUnproven: true, writeUnproven: true };
   }
 
   if (CLASSIC_TOKEN.test(segment)) state.stage.installsClassic = true;
@@ -671,6 +998,23 @@ function processSegment(
   const afterVerb = segment.slice(verb.index);
   const kbs: string[] = [];
   for (const m of afterVerb.matchAll(/\bKB(\d{7})\b/gi)) {
+    // A KB named inside a path through a variable that cannot be
+    // derived proves nothing: that file may not be the KB package,
+    // and its binding was already cleared conservatively.
+    const at = m.index ?? 0;
+    const tokenStart =
+      Math.max(
+        afterVerb.lastIndexOf(" ", at),
+        afterVerb.lastIndexOf('"', at),
+        afterVerb.lastIndexOf("'", at),
+        afterVerb.lastIndexOf(";", at),
+      ) + 1;
+    const tokenEndMatch = afterVerb.slice(at).search(/[\s"';]/);
+    const token = afterVerb.slice(
+      tokenStart,
+      tokenEndMatch < 0 ? undefined : at + tokenEndMatch,
+    );
+    if (hasUnresolvedVar(token)) continue;
     kbs.push("KB" + m[1]);
   }
   const article = afterVerb.match(/-kbarticleid\s+["']?(?:KB)?(\d{7})\b/i);
@@ -680,7 +1024,7 @@ function processSegment(
     if (kb) kbs.push(kb);
   }
   for (const kb of [...new Set(kbs)]) {
-    if (ctx.installUnproven) {
+    if (ctx.installUnproven || ctx.heredoc) {
       // Error-masked or conditional install: the build can succeed
       // without the KB landing, so it is not positive evidence and
       // does not clear an earlier uninstall negation.
@@ -703,9 +1047,14 @@ function processCopy(
   if (trimmed.startsWith("[")) {
     try {
       const parsed: unknown = JSON.parse(trimmed);
-      if (!Array.isArray(parsed)) return;
+      if (!Array.isArray(parsed)) {
+        clearAllBindings(state);
+        return;
+      }
       tokens = parsed.filter((t): t is string => typeof t === "string");
     } catch {
+      // An unparseable COPY destination may be anywhere.
+      clearAllBindings(state);
       return;
     }
   } else {
@@ -718,8 +1067,20 @@ function processCopy(
     else if (token.startsWith("--")) continue;
     else args.push(token);
   }
-  if (args.length < 2) return;
+  if (args.length < 2) {
+    clearAllBindings(state);
+    return;
+  }
   const dest = args[args.length - 1] ?? "";
+  if (
+    hasUnresolvedVar(dest) ||
+    (state.workdirUnknown && isRelativePath(dest))
+  ) {
+    // Destination through a variable that cannot be derived (or
+    // relative to an unknown WORKDIR) may overwrite any bound file.
+    clearAllBindings(state);
+    return;
+  }
   const sources = args.slice(0, -1);
   for (const src of sources) {
     const srcIsDir =
@@ -764,6 +1125,134 @@ function processCopy(
 }
 
 /**
+ * Record an ARG or ENV declaration. Only literal values (after
+ * expanding earlier literals) are derivable; a value through an
+ * unknown variable, or an ARG with no default that no global ARG
+ * supplies, is unknown and any destination through it is treated
+ * conservatively. ENV supports both `ENV name=value ...` and the
+ * legacy `ENV name value with spaces` form.
+ */
+function recordVarDeclaration(
+  vars: Map<string, StageVar>,
+  globalVars: Map<string, StageVar>,
+  instruction: string,
+  body: string,
+): void {
+  const isEnv = instruction === "ENV";
+  const store = (name: string, rawValue: string | null): void => {
+    if (rawValue === null) {
+      // ARG without a default inherits the global ARG value when
+      // one exists; otherwise the build may supply anything.
+      const global = globalVars.get(name);
+      vars.set(name, {
+        value: global ? global.value : null,
+        env: isEnv,
+      });
+      return;
+    }
+    const unquoted = stripQuotes(rawValue.trim());
+    const expanded = expandDockerVars(vars, unquoted);
+    vars.set(name, {
+      value: hasUnresolvedVar(expanded) ? null : expanded,
+      env: isEnv,
+    });
+  };
+  if (isEnv) {
+    const firstToken = body.trim().split(/\s+/)[0] ?? "";
+    if (!firstToken.includes("=")) {
+      const legacy = body
+        .trim()
+        .match(/^([A-Za-z_][A-Za-z0-9_]*)\s+([\s\S]*)$/);
+      if (legacy?.[1]) store(legacy[1], legacy[2] ?? "");
+      return;
+    }
+  }
+  for (const token of tokenize(body)) {
+    const eq = token.indexOf("=");
+    if (eq > 0) {
+      store(token.slice(0, eq), token.slice(eq + 1));
+    } else if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(token)) {
+      store(token, null);
+    }
+  }
+}
+
+/**
+ * Analyze a RUN heredoc body as commands: uninstalls negate,
+ * classic features count, overwrites clear bindings. An install in
+ * the body is unproven, never positive evidence. A heredoc run by
+ * an interpreter other than a shell, or one that never terminates,
+ * cannot be analyzed and marks the stage heredocUnproven.
+ */
+function processRunHeredocs(
+  state: StageState,
+  instructionBody: string,
+  heredocs: Heredoc[],
+): void {
+  const beforeMarker = instructionBody.split("<<")[0]?.trim() ?? "";
+  const interpreter = (
+    beforeMarker.split(/\s+/).find((t) => t !== "" && !t.startsWith("--")) ?? ""
+  ).toLowerCase();
+  const shell: "cmd" | "powershell" | "other" =
+    interpreter === "" || /^(cmd|command)(\.exe)?$/.test(interpreter)
+      ? state.shellPowershell && interpreter === ""
+        ? "powershell"
+        : "cmd"
+      : /^(powershell|pwsh)(\.exe)?$/.test(interpreter)
+        ? "powershell"
+        : "other";
+  for (const heredoc of heredocs) {
+    if (!heredoc.terminated || shell === "other") {
+      state.stage.heredocUnproven = true;
+      clearAllBindings(state);
+    }
+    for (const rawLine of heredoc.body) {
+      const line = rawLine.trim();
+      if (line === "") continue;
+      const expanded = heredoc.quoted
+        ? line
+        : expandDockerVars(state.vars, line);
+      processChain(state, expanded, {
+        installUnproven: false,
+        writeUnproven: false,
+        heredoc: true,
+        shell,
+      });
+    }
+  }
+}
+
+/**
+ * A COPY/ADD heredoc writes its body to the destination: that
+ * overwrites a bound file there, or every binding under a
+ * destination directory. An unparseable or variable destination
+ * clears every binding.
+ */
+function processCopyHeredoc(
+  state: StageState,
+  body: string,
+  heredocCount: number,
+): void {
+  const tokens = tokenize(body).filter(
+    (t) => !t.startsWith("--") && !t.startsWith("<<"),
+  );
+  const dest = tokens[tokens.length - 1] ?? "";
+  if (
+    dest === "" ||
+    hasUnresolvedVar(dest) ||
+    (state.workdirUnknown && isRelativePath(dest))
+  ) {
+    clearAllBindings(state);
+    return;
+  }
+  if (heredocCount > 1 || /[\\/]$/.test(dest) || dest === ".") {
+    clearBindingsUnder(state, dest);
+  } else {
+    setBinding(state, dest, null);
+  }
+}
+
+/**
  * Parse a Dockerfile into stages with net state. Commands apply in
  * order within a stage: an uninstall negates an earlier install, an
  * overwrite deletes a package binding. Only the final stage ships, so
@@ -774,14 +1263,18 @@ function processCopy(
 export function dockerfileStages(content: string): DockerfileStage[] {
   const states: StageState[] = [];
   let state: StageState | null = null;
-  for (const { text, line } of logicalLines(content)) {
+  // ARG declared before the first FROM: usable in FROM lines, and
+  // inside a stage only when redeclared there.
+  const globalVars = new Map<string, StageVar>();
+  for (const { text, line, heredocs } of logicalLines(content)) {
     const from = text.match(
       /^FROM\s+(?:--platform=\S+\s+)?(\S+)(?:\s+AS\s+(\S+))?/i,
     );
     if (from?.[1]) {
+      const image = expandDockerVars(globalVars, from[1]);
       const stage: DockerfileStage = {
-        image: from[1],
-        effectiveImage: from[1],
+        image,
+        effectiveImage: image,
         line,
         alias: from[2]?.toLowerCase() ?? null,
         kbInstalls: [],
@@ -789,13 +1282,21 @@ export function dockerfileStages(content: string): DockerfileStage[] {
         installsClassic: false,
         negatedKbs: [],
         overwrittenKbs: [],
-        bakedInKbs: fixedTagKbs(from[1]),
+        bakedInKbs: fixedTagKbs(image),
         unprovenKbs: [],
+        heredocUnproven: false,
       };
-      state = { stage, fileKbs: new Map(), workdir: "" };
+      state = {
+        stage,
+        fileKbs: new Map(),
+        workdir: "",
+        workdirUnknown: false,
+        vars: new Map(),
+        shellPowershell: false,
+      };
       const parent = [...states]
         .reverse()
-        .find((s) => s.stage.alias === from[1]?.toLowerCase());
+        .find((s) => s.stage.alias === image.toLowerCase());
       if (parent) {
         stage.effectiveImage = parent.stage.effectiveImage;
         stage.kbInstalls = [...parent.stage.kbInstalls];
@@ -807,27 +1308,101 @@ export function dockerfileStages(content: string): DockerfileStage[] {
         // parent already uninstalled does not come back.
         stage.bakedInKbs = [...parent.stage.bakedInKbs];
         stage.unprovenKbs = [...parent.stage.unprovenKbs];
+        stage.heredocUnproven = parent.stage.heredocUnproven;
         state.fileKbs = new Map(parent.fileKbs);
         state.workdir = parent.workdir;
+        state.workdirUnknown = parent.workdirUnknown;
+        state.shellPowershell = parent.shellPowershell;
+        // ENV persists into the inheriting stage; ARG does not.
+        for (const [name, entry] of parent.vars) {
+          if (entry.env) state.vars.set(name, { ...entry });
+        }
       }
       states.push(state);
       continue;
     }
+    const declaration = text.match(/^(ARG|ENV)\s+(.*)$/i);
+    if (declaration?.[1] && declaration[2]) {
+      const instruction = declaration[1].toUpperCase();
+      if (state) {
+        recordVarDeclaration(
+          state.vars,
+          globalVars,
+          instruction,
+          declaration[2],
+        );
+      } else if (instruction === "ARG") {
+        recordVarDeclaration(
+          globalVars,
+          globalVars,
+          instruction,
+          declaration[2],
+        );
+      }
+      continue;
+    }
     if (!state) continue;
+    const shellInstruction = text.match(/^SHELL\s+(.*)$/i);
+    if (shellInstruction?.[1]) {
+      state.shellPowershell = /powershell|pwsh/i.test(shellInstruction[1]);
+      continue;
+    }
     const workdir = text.match(/^WORKDIR\s+(\S+)/i);
     if (workdir?.[1]) {
-      state.workdir = normalizePath(workdir[1], state.workdir);
+      const expanded = expandDockerVars(state.vars, workdir[1]);
+      if (hasUnresolvedVar(expanded)) {
+        // Relative destinations from here may land anywhere.
+        clearAllBindings(state);
+        state.workdirUnknown = true;
+      } else {
+        state.workdir = normalizePath(
+          expanded,
+          state.workdirUnknown ? "" : state.workdir,
+        );
+        state.workdirUnknown =
+          !/^[a-z]:\//i.test(expanded.replace(/\\/g, "/")) &&
+          state.workdirUnknown;
+        if (/^[a-z]:\//i.test(expanded.replace(/\\/g, "/"))) {
+          state.workdirUnknown = false;
+        }
+      }
       continue;
     }
     const copy = text.match(/^(COPY|ADD)\s+(.*)$/i);
     if (copy?.[2]) {
       if (CLASSIC_TOKEN.test(text)) state.stage.installsClassic = true;
-      processCopy(state, copy[2], (copy[1] ?? "COPY").toUpperCase());
+      const body = expandDockerVars(state.vars, copy[2]);
+      if (heredocs.length > 0) {
+        processCopyHeredoc(state, body, heredocs.length);
+        if (heredocs.some((h) => !h.terminated)) {
+          state.stage.heredocUnproven = true;
+        }
+      } else {
+        processCopy(state, body, (copy[1] ?? "COPY").toUpperCase());
+      }
       continue;
     }
     const run = text.match(/^RUN\s+(.*)$/i);
     if (!run?.[1]) continue;
-    let body = run[1].trim();
+    let body = expandDockerVars(state.vars, run[1].trim());
+    if (heredocs.length > 0) {
+      const beforeMarker = body.split("<<")[0]?.trim() ?? "";
+      if (
+        beforeMarker !== "" &&
+        !/^(powershell|pwsh|cmd)(\.exe)?(\s+-(command|c))?$/i.test(
+          beforeMarker,
+        ) &&
+        !/^--\S+(\s+--\S+)*$/.test(beforeMarker)
+      ) {
+        processChain(state, beforeMarker, {
+          installUnproven: false,
+          writeUnproven: false,
+          heredoc: true,
+        });
+      }
+      processRunHeredocs(state, body, heredocs);
+      continue;
+    }
     if (body.startsWith("[")) {
       try {
         const parsed: unknown = JSON.parse(body);
@@ -867,6 +1442,7 @@ export interface JudgeImageOptions {
   overwrittenKbs?: string[];
   bakedInKbs?: string[];
   unprovenKbs?: string[];
+  heredocUnproven?: boolean;
 }
 
 /** Exact KBs for the OS/framework combo derivable from an image tag. */
@@ -935,6 +1511,31 @@ function fixedTagKbs(image: string): string[] {
 }
 
 export function judgeImage(
+  image: string,
+  kbInstalls: string[],
+  unrecognizedKbs: string[] = [],
+  options: JudgeImageOptions = {},
+): ImageJudgment {
+  const judgment = judgeImageInner(image, kbInstalls, unrecognizedKbs, options);
+  if (
+    options.heredocUnproven &&
+    (judgment.verdict === "PATCHED" || judgment.verdict === "NOT-AFFECTED")
+  ) {
+    // A heredoc that could not be analyzed may have removed the
+    // fix or added classic ASP.NET; safe is unproven.
+    return {
+      verdict: "AT-RISK",
+      reason:
+        "The final stage contains a heredoc that could not be analyzed (unterminated, or run by a non-shell interpreter), so it may have changed the patch state. " +
+        judgment.reason,
+      action:
+        "Rewrite the heredoc as plain RUN/COPY lines iisgate can judge, or supply host evidence for the shipped image.",
+    };
+  }
+  return judgment;
+}
+
+function judgeImageInner(
   image: string,
   kbInstalls: string[],
   unrecognizedKbs: string[] = [],
@@ -1888,6 +2489,7 @@ export function scanTree(root: string, ignoreDirs: string[] = []): ScanResult {
         overwrittenKbs: stage.overwrittenKbs,
         bakedInKbs: stage.bakedInKbs,
         unprovenKbs: stage.unprovenKbs,
+        heredocUnproven: stage.heredocUnproven,
       },
     );
     let verdict = j.verdict;
