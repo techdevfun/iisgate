@@ -75,10 +75,10 @@ export interface ImageJudgment {
 }
 
 const INSTALL_VERB =
-  /\b(wusa(\.exe)?|dism(\.exe)?\b[^&|;]*\/add-package|add-windowspackage|install-windowsupdate|start-process)\b/i;
+  /\b(wusa(\.exe)?|dism(\.exe)?\b[^&|;]*\/add-package|add-windowspackage|install-windowsupdate|start-process|saps)\b/i;
 const ECHO_TOKEN = /\b(echo|write-host|write-output|printf)\b/i;
 const UNINSTALL_TOKEN =
-  /(\bwusa(\.exe)?\b[^&|;]*\/uninstall\b|\bdism(\.exe)?\b[^&|;]*\/remove-package\b|remove-windowspackage|\bwmic(\.exe)?\b[^&|;]*\bqfe\b[^&|;]*\bcall\s+uninstall\b)/i;
+  /(\bwusa(\.exe)?\b[^&|;]*\/uninstall\b|\bdism(\.exe)?\b[^&|;]*\/remove-package\b|remove-windowspackage|uninstall-windowsupdate|\bwmic(\.exe)?\b[^&|;]*\bqfe\b[^&|;]*\bcall\s+uninstall\b)/i;
 const CLASSIC_TOKEN =
   /Web-Asp-Net|IIS-ASPNET|aspnet_regiis|System\.Web|NET-Framework-45-ASPNET|AspNet45/i;
 
@@ -337,13 +337,56 @@ function tokenize(body: string): string[] {
 }
 
 /**
+ * Placeholders for characters a PowerShell backtick escape made
+ * literal (backtick, quotes, dollar, space and separators), so the
+ * escaped character cannot act as syntax while the segment is
+ * analyzed. Path normalization restores the real character.
+ */
+const ESCAPED_CHARS: Record<string, string> = {
+  "\ue000": "`",
+  "\ue001": '"',
+  "\ue002": "'",
+  "\ue003": "$",
+  "\ue004": " ",
+  "\ue005": ";",
+  "\ue006": "|",
+  "\ue007": "&",
+  "\ue008": "(",
+  "\ue009": ")",
+  "\ue00a": "{",
+  "\ue00b": "}",
+  "\ue00c": "#",
+  "\ue00d": "<",
+  "\ue00e": ">",
+};
+
+function restoreEscaped(text: string): string {
+  return text.replace(/[\ue000-\ue00e]/g, (ch) => ESCAPED_CHARS[ch] ?? ch);
+}
+
+/**
  * Normalize a package path for binding identity. A binding is tied to
  * the exact file path: installing a same-named file in another
- * directory is a different file and proves nothing.
+ * directory is a different file and proves nothing. Windows spellings
+ * of the same file are folded together: an extended-length or device
+ * prefix (\\?\C:\..., \\.\C:\..., \\?\UNC\server\share\...) names the
+ * plain path, and Win32 strips a trailing dot or space from every
+ * path component, so update.msu. is update.msu.
  */
 function normalizePath(raw: string, workdir: string): string {
-  let path = stripQuotes(raw.trim()).replace(/;$/, "").replace(/\\/g, "/");
+  let path = restoreEscaped(stripQuotes(raw.trim()))
+    .replace(/;$/, "")
+    .replace(/\\/g, "/");
   path = path.toLowerCase();
+  if (path.startsWith("//?/unc/")) {
+    path = "//" + path.slice("//?/unc/".length);
+  } else if (
+    path.startsWith("//?/") ||
+    path.startsWith("//./") ||
+    path.startsWith("/??/")
+  ) {
+    path = path.slice(4);
+  }
   const isAbsolute = /^[a-z]:\//.test(path) || path.startsWith("/");
   if (!isAbsolute && workdir !== "") {
     path = workdir.replace(/\/$/, "") + "/" + path;
@@ -352,12 +395,51 @@ function normalizePath(raw: string, workdir: string): string {
   const prefix = prefixMatch?.[1] ?? "";
   const rest = path.slice(prefix.length);
   const segments: string[] = [];
-  for (const seg of rest.split("/")) {
-    if (seg === "" || seg === ".") continue;
-    if (seg === "..") segments.pop();
-    else segments.push(seg);
+  for (const rawSeg of rest.split("/")) {
+    if (rawSeg === "" || rawSeg === ".") continue;
+    if (rawSeg === "..") {
+      segments.pop();
+      continue;
+    }
+    const seg = rawSeg.replace(/[. ]+$/, "");
+    if (seg !== "") segments.push(seg);
   }
   return prefix + segments.join("/");
+}
+
+/**
+ * An 8.3 short name (UPDATE~1.MSU) may name a longer file in the same
+ * directory whose stem starts with the short stem. Writing through
+ * the short name can therefore overwrite that bound file, so a write
+ * segment matches a bound segment when either side is the 8.3 form
+ * of the other. This only ever deletes bindings; an install through
+ * a short name still proves nothing by itself.
+ */
+function shortNameParts(seg: string): { prefix: string; ext: string } | null {
+  const m = seg.match(/^([^.~]{1,6})~\d+(?:\.([^.]{1,3}))?$/);
+  if (!m?.[1]) return null;
+  return { prefix: m[1], ext: m[2] ?? "" };
+}
+
+function segmentMatches(writeSeg: string, boundSeg: string): boolean {
+  if (writeSeg === boundSeg) return true;
+  const matchesShort = (
+    short: { prefix: string; ext: string },
+    longSeg: string,
+  ): boolean => {
+    const dot = longSeg.indexOf(".");
+    const stem = (dot < 0 ? longSeg : longSeg.slice(0, dot)).replace(
+      /[ .]/g,
+      "",
+    );
+    const ext = dot < 0 ? "" : longSeg.slice(dot + 1);
+    if (!stem.startsWith(short.prefix)) return false;
+    return short.ext === "" ? ext === "" : ext.startsWith(short.ext);
+  };
+  const writeShort = shortNameParts(writeSeg);
+  if (writeShort && matchesShort(writeShort, boundSeg)) return true;
+  const boundShort = shortNameParts(boundSeg);
+  return boundShort !== null && matchesShort(boundShort, writeSeg);
 }
 
 /**
@@ -493,6 +575,21 @@ function setBinding(
     return;
   }
   const key = normalizePath(target, state.workdir);
+  // A write through an 8.3 short name (or onto a file bound through
+  // one) may land on a same-directory bound file: that binding is
+  // gone even though the spelled paths differ.
+  const keySegments = key.split("/");
+  for (const [boundKey, bound] of [...state.fileKbs]) {
+    if (boundKey === key) continue;
+    const boundSegments = boundKey.split("/");
+    if (
+      boundSegments.length === keySegments.length &&
+      keySegments.every((seg, i) => segmentMatches(seg, boundSegments[i] ?? ""))
+    ) {
+      recordOverwritten(state, bound);
+      state.fileKbs.delete(boundKey);
+    }
+  }
   const previous = state.fileKbs.get(key);
   if (kb) {
     state.fileKbs.set(key, kb);
@@ -527,12 +624,16 @@ function clearBindingsUnder(state: StageState, destRaw: string): void {
     return;
   }
   const dest = normalizePath(destRaw, state.workdir);
+  const destSegments = dest.split("/").filter((s) => s !== "");
   for (const [key, bound] of [...state.fileKbs]) {
+    const keySegments = key.split("/").filter((s) => s !== "");
     if (
       dest === "" ||
       dest === "/" ||
-      key === dest ||
-      key.startsWith(dest + "/")
+      (keySegments.length >= destSegments.length &&
+        destSegments.every((seg, i) =>
+          segmentMatches(seg, keySegments[i] ?? ""),
+        ))
     ) {
       recordOverwritten(state, bound);
       state.fileKbs.delete(key);
@@ -578,6 +679,165 @@ function removeInstall(state: StageState, kb: string): void {
 /** Package-file references (.msu/.cab) mentioned in a command. */
 function packageFilesIn(text: string): string[] {
   return [...text.matchAll(/[^\s"';]+\.(?:msu|cab)\b/gi)].map((m) => m[0]);
+}
+
+interface PsArgs {
+  positional: string[];
+  named: Map<string, string>;
+  /** An unknown or ambiguous parameter: paths cannot be proven. */
+  unknown: boolean;
+}
+
+const PS_COMMON_VALUE_PARAMS = [
+  "erroraction",
+  "warningaction",
+  "informationaction",
+  "progressaction",
+  "errorvariable",
+  "warningvariable",
+  "informationvariable",
+  "outvariable",
+  "outbuffer",
+  "pipelinevariable",
+];
+const PS_COMMON_SWITCH_PARAMS = ["verbose", "debug", "confirm", "whatif"];
+
+/**
+ * Parse PowerShell cmdlet arguments: named (-Path value,
+ * -Path:value, any unambiguous parameter-name prefix), switch and
+ * positional forms. An unknown or ambiguous parameter, or a value
+ * parameter with no value, marks the command unparseable so the
+ * caller deletes bindings conservatively instead of guessing which
+ * token was the path.
+ */
+function parsePsArgs(
+  tokens: string[],
+  valueParams: string[],
+  switchParams: string[],
+): PsArgs {
+  const positional: string[] = [];
+  const named = new Map<string, string>();
+  let unknown = false;
+  let restPositional = false;
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i] ?? "";
+    if (restPositional) {
+      positional.push(token);
+      continue;
+    }
+    if (token === "--") {
+      restPositional = true;
+      continue;
+    }
+    const flag = token.match(/^-([A-Za-z][A-Za-z0-9]*)(?:[:=]([\s\S]*))?$/);
+    if (!flag?.[1]) {
+      positional.push(token);
+      continue;
+    }
+    const name = flag[1].toLowerCase();
+    const allValue = [...valueParams, ...PS_COMMON_VALUE_PARAMS];
+    const allSwitch = [...switchParams, ...PS_COMMON_SWITCH_PARAMS];
+    const matches = [...allValue, ...allSwitch].filter((p) =>
+      p.startsWith(name),
+    );
+    if (matches.length !== 1) {
+      unknown = true;
+      continue;
+    }
+    const param = matches[0] ?? "";
+    if (allSwitch.includes(param)) continue;
+    let value = flag[2];
+    if (value === undefined || value === "") {
+      value = tokens[i + 1];
+      if (value === undefined || /^-[A-Za-z]/.test(value)) {
+        unknown = true;
+        continue;
+      }
+      i += 1;
+    }
+    named.set(param, value);
+  }
+  return { positional, named, unknown };
+}
+
+/** Split a comma-joined PowerShell array argument into its items. */
+function splitComma(values: Array<string | undefined>): string[] {
+  return values.flatMap((v) =>
+    v === undefined ? [] : v.split(",").filter((item) => item !== ""),
+  );
+}
+
+/**
+ * Unescape PowerShell backtick escapes in a command segment, so
+ * wu`sa.exe, /un`install and /k`b: are analyzed as the command that
+ * actually runs. Inside single quotes a backtick is literal, as in
+ * PowerShell. An escaped syntax character (quote, dollar, space,
+ * separator) becomes a placeholder so it cannot act as syntax. A
+ * backtick that cannot be resolved (trailing, or before a character
+ * with no literal reading) is flagged; the caller blocks a safe
+ * verdict when such a segment touches the patch state.
+ */
+function unescapeBackticks(segment: string): {
+  text: string;
+  unresolved: boolean;
+} {
+  if (!segment.includes("`")) return { text: segment, unresolved: false };
+  const placeholders: Record<string, string> = {
+    "`": "\ue000",
+    '"': "\ue001",
+    "'": "\ue002",
+    $: "\ue003",
+    " ": "\ue004",
+    ";": "\ue005",
+    "|": "\ue006",
+    "&": "\ue007",
+    "(": "\ue008",
+    ")": "\ue009",
+    "{": "\ue00a",
+    "}": "\ue00b",
+    "#": "\ue00c",
+    "<": "\ue00d",
+    ">": "\ue00e",
+  };
+  let out = "";
+  let unresolved = false;
+  let quote: string | null = null;
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i] ?? "";
+    if (quote === "'") {
+      out += ch;
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (ch === '"' || (ch === "'" && quote === null)) {
+      quote = quote === ch ? null : ch;
+      out += ch;
+      continue;
+    }
+    if (ch !== "`") {
+      out += ch;
+      continue;
+    }
+    const next = segment[i + 1];
+    if (next === undefined) {
+      unresolved = true;
+      continue;
+    }
+    i += 1;
+    // A backtick before a letter is the literal letter, in command
+    // position and inside the double-quoted -Command string alike
+    // (r`ni, upd`ate.msu, i`ex): folding it to a control character
+    // would hide the verb that actually runs.
+    if (/[A-Za-z0-9/._:\\-]/.test(next)) {
+      out += next;
+    } else if (placeholders[next] !== undefined) {
+      out += placeholders[next];
+    } else {
+      unresolved = true;
+      out += next;
+    }
+  }
+  return { text: out, unresolved };
 }
 
 /**
@@ -678,59 +938,42 @@ function processBitsTransfer(
 }
 
 /**
- * ren/rename (cmd, and the PowerShell Rename-Item alias) renames a
- * file or directory in place: the bound file is no longer at its
- * old path, so its binding is gone, exactly like del. Renaming a
- * bound file to a plain new name rebinds it at the sibling path;
- * renaming a directory deletes every binding under the old path.
+ * ren/rename (cmd) and Rename-Item with its rni alias (PowerShell)
+ * rename a file or directory in place: the bound file is no longer
+ * at its old path, so its binding is gone, exactly like del.
+ * Renaming a bound file to a plain new name rebinds it at the
+ * sibling path; renaming a directory deletes every binding under
+ * the old path. Named (-Path/-LiteralPath/-NewName), positional and
+ * pipeline forms are all parsed; an unparseable form may rename any
+ * bound file, so every binding is deleted.
  */
 function processRen(state: StageState, segment: string): boolean {
-  const verb = segment.match(/(?:^|[\s({;=])(ren|rename)(?=\s)/i);
+  const verb = segment.match(
+    /(?:^|[\s({;=])(?:(?:[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)+\\)?)?(rename-item|rni|rename|ren)(?=\s|$)/i,
+  );
   if (!verb || verb.index === undefined) return false;
-  const tokens = tokenize(segment.slice(verb.index + verb[0].length)).slice(0);
-  let source: string | null = null;
-  let newName: string | null = null;
-  const positional: string[] = [];
-  for (let i = 0; i < tokens.length; i++) {
-    const token = tokens[i] ?? "";
-    const flag = token.match(/^-([A-Za-z]+)(?:[:=]([\s\S]*))?$/);
-    if (flag?.[1]) {
-      const name = flag[1].toLowerCase();
-      const params = [
-        "path",
-        "literalpath",
-        "newname",
-        "force",
-        "passthru",
-        "confirm",
-        "whatif",
-        "credential",
-      ];
-      const matches = params.filter((p) => p.startsWith(name));
-      const param = matches.length === 1 ? (matches[0] ?? "") : "";
-      const isPath = param === "path" || param === "literalpath";
-      const isNewName = param === "newname";
-      if (!isPath && !isNewName) continue;
-      let value = flag[2];
-      if (value === undefined || value === "") {
-        value = tokens[i + 1];
-        if (value === undefined) break;
-        i += 1;
-      }
-      if (isPath) source = value;
-      else newName = value;
-      continue;
-    }
-    if (/^\/[a-z?]+$/i.test(token)) continue;
-    positional.push(token);
-  }
-  if (source === null) {
-    source = positional[0] ?? null;
-    if (newName === null) newName = positional[1] ?? null;
-  } else if (newName === null) {
-    newName = positional[0] ?? null;
-  }
-  if (source === null || source === "") {
+  const tokens = tokenize(segment.slice(verb.index + verb[0].length)).filter(
+    (t) => !/^\/[a-z?]+$/i.test(t),
+  );
+  const args = parsePsArgs(
+    tokens,
+    ["path", "literalpath", "newname", "credential"],
+    ["force", "passthru"],
+  );
+  const namedSource = args.named.get("path") ?? args.named.get("literalpath");
+  const sources = splitComma([namedSource]);
+  let source: string | null = sources[0] ?? null;
+  let newName: string | null = args.named.get("newname") ?? null;
+  const positional = [...args.positional];
+  if (source === null) source = positional.shift() ?? null;
+  if (newName === null) newName = positional.shift() ?? null;
+  if (
+    args.unknown ||
+    sources.length > 1 ||
+    positional.length > 0 ||
+    source === null ||
+    source === ""
+  ) {
     clearAllBindings(state);
     return true;
   }
@@ -854,14 +1097,15 @@ function processFileWrite(
   }
 
   const downloadVerb =
-    /\b(invoke-webrequest|invoke-restmethod|iwr|curl(\.exe)?|wget(\.exe)?|start-bitstransfer|bitsadmin|certutil(\.exe)?)\b/i;
+    /\b(invoke-webrequest|invoke-restmethod|iwr|irm|curl(\.exe)?|wget(\.exe)?|start-bitstransfer|bitsadmin|certutil(\.exe)?)\b/i;
   if (downloadVerb.test(segment)) {
     let target: string | null = null;
     const outFlag = segment.match(
-      /(?:-outfile|--output(?:=|\s+)|-destination|-o|-O)\s*["']?([^\s"';]+)/i,
+      /(?:-outfile|--output|-destination|-o|-O)(?:[:=]|\s+)\s*["']?([^\s"';]+)|(?:^|(?<=\s))-o(?!utfile(?:[:=\s]|$)|nline\b|utput\b)([^\s"';]+)/i,
     );
-    if (outFlag?.[1] && !/^https?:/i.test(outFlag[1])) {
-      target = outFlag[1];
+    const outValue = outFlag?.[1] ?? outFlag?.[2];
+    if (outValue && !/^https?:/i.test(outValue)) {
+      target = outValue;
     } else if (/\bcurl(\.exe)?\b[^&|;]*\s-O\b/i.test(segment)) {
       const url = segment.match(/https?:\/\/[^\s"';]+/i)?.[0];
       if (url) target = baseName(url);
@@ -890,7 +1134,7 @@ function processFileWrite(
   // Archive extraction overwrites whatever sits under the destination.
   if (/\b(expand-archive|unzip|tar)\b/i.test(segment)) {
     const destFlag = segment.match(
-      /(?:-destinationpath|-destination|-d|-C)\s+["']?([^\s"';]+)/i,
+      /(?:-destinationpath|-destination|-d|-C)(?:[:=]|\s+)\s*["']?([^\s"';]+)/i,
     );
     clearBindingsUnder(state, destFlag?.[1] ?? state.workdir);
     return true;
@@ -940,7 +1184,7 @@ function processFileWrite(
     /^\s*(?:[^\s"']*[\\/])?expand(\.exe)?(?:\s+([\s\S]*))?$/i,
   );
   const startProcessExpand =
-    !expandVerb && /^\s*start-process\b/i.test(segment)
+    !expandVerb && /^\s*(?:[&.]\s*)?(start-process|saps|start)\b/i.test(segment)
       ? tokenize(segment)
           .flatMap((t) => t.split(/[\s,]+/))
           .filter((t) => t !== "")
@@ -978,23 +1222,68 @@ function processFileWrite(
     return true;
   }
 
+  // Copy/move verbs and their standard PowerShell aliases (cpi, mi,
+  // cp, mv, copy, move) are one verb family: overwriting or moving
+  // a bound file deletes its binding. Named (-Path/-LiteralPath/
+  // -Destination in any order), positional and pipeline forms are
+  // parsed; an unparseable form may land anywhere.
   const copyVerb = segment.match(
-    /^\s*(copy-item|move-item|rename-item|copy|move|xcopy|robocopy|cp|mv)\b/i,
+    /^\s*(?:[&.]\s*)?(?:(?:[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)+\\)?)?(copy-item|move-item|cpi|mi|xcopy|robocopy|copy|move|cp|mv)(?=\s|$)/i,
   );
-  if (copyVerb) {
-    const destFlag = segment.match(
-      /(?:-destination|-newname)\s+["']?([^\s"';]+)/i,
-    );
-    const positional = tokenize(segment)
-      .slice(1)
-      .filter((t) => !t.startsWith("-") && !/^\/[a-z]+$/i.test(t));
-    const src = positional[0];
-    const dest = destFlag?.[1] ?? positional[1];
-    if (src && dest) {
-      const verbName = (copyVerb[1] ?? "").toLowerCase();
+  if (copyVerb?.[1]) {
+    const verbName = copyVerb[1].toLowerCase();
+    const isMove = /^(move-item|mi|move|mv)$/.test(verbName);
+    const isDirCopyTool = verbName === "xcopy" || verbName === "robocopy";
+    const tokens = tokenize(
+      segment.slice((copyVerb.index ?? 0) + copyVerb[0].length),
+    ).filter((t) => !/^\/[a-z]+$/i.test(t));
+    const args = isDirCopyTool
+      ? { positional: tokens, named: new Map<string, string>(), unknown: false }
+      : parsePsArgs(
+          tokens,
+          [
+            "path",
+            "literalpath",
+            "destination",
+            "filter",
+            "include",
+            "exclude",
+            "credential",
+            "fromsession",
+            "tosession",
+          ],
+          ["recurse", "force", "passthru", "container"],
+        );
+    const namedSources = splitComma([
+      args.named.get("path") ?? args.named.get("literalpath"),
+    ]);
+    const positional = [...args.positional];
+    const sources =
+      namedSources.length > 0 ? namedSources : splitComma([positional.shift()]);
+    let dest: string | null = args.named.get("destination") ?? null;
+    if (dest === null) dest = positional.shift() ?? null;
+    const extraPositional = isDirCopyTool ? [] : positional;
+    if (args.unknown || extraPositional.length > 0) {
+      clearAllBindings(state);
+      return true;
+    }
+    if (dest === null || dest === "") {
+      // No destination named: the file lands in the workdir under
+      // its own name, or the form cannot be proven; either way no
+      // binding under the workdir (or anywhere) stays proven.
+      clearBindingsUnder(state, state.workdir);
+      return true;
+    }
+    if (sources.length === 0) {
+      // Pipeline input: the content arriving at the destination is
+      // unproven, and a move may have taken the bound file itself.
+      if (isMove) clearAllBindings(state);
+      else setBinding(state, dest, null);
+      return true;
+    }
+    for (const src of sources) {
       const srcIsDir =
-        verbName === "xcopy" ||
-        verbName === "robocopy" ||
+        isDirCopyTool ||
         /-recurse\b/i.test(segment) ||
         /[\\/]$/.test(src) ||
         src === "." ||
@@ -1006,38 +1295,55 @@ function processFileWrite(
         // A directory copy can overwrite any bound file under the
         // destination; its contents are unproven, so no new binding.
         clearBindingsUnder(state, dest);
-        if (/move|rename|^mv$/.test(verbName)) {
-          clearBindingsUnder(state, src);
-        }
-        return true;
+        if (isMove) clearBindingsUnder(state, src);
+        continue;
       }
-      const isDirDest = /[\\/]$/.test(dest);
-      const target = isDirDest ? dest + baseName(src) : dest;
+      const isDirDest =
+        /[\\/]$/.test(dest) || dest === "." || sources.length > 1;
+      const target = isDirDest
+        ? dest.replace(/[\\/]?$/, "/") + baseName(src)
+        : dest;
       const kb = writeUnproven
         ? null
         : (kbInText(src) ?? lookupBinding(state, src) ?? null);
       setBinding(state, target, kb);
-      if (/move|rename|^mv$/i.test(copyVerb[1] ?? "")) {
+      if (isMove) {
         setBinding(state, src, null);
         // Moving the bound file itself is not an overwrite loss.
-        const movedKb = kb;
-        if (movedKb) {
+        if (kb) {
           state.stage.overwrittenKbs = state.stage.overwrittenKbs.filter(
-            (k) => k !== movedKb,
+            (k) => k !== kb,
           );
         }
       }
-      return true;
     }
-    return false;
+    return true;
   }
 
-  const deleteVerb = /^\s*(remove-item|del|erase|rm|rmdir)\b/i;
-  if (deleteVerb.test(segment)) {
-    const positional = tokenize(segment)
-      .slice(1)
-      .filter((t) => !t.startsWith("-") && !/^\/[a-z]+$/i.test(t));
-    for (const target of positional) {
+  // Delete verbs and their standard PowerShell aliases (ri, rd,
+  // rm, rmdir, del, erase). A pipeline or unparseable delete may
+  // remove any bound file.
+  const deleteVerb = segment.match(
+    /^\s*(?:[&.]\s*)?(?:(?:[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)+\\)?)?(remove-item|ri|del|erase|rmdir|rd|rm)(?=\s|$)/i,
+  );
+  if (deleteVerb?.[1]) {
+    const tokens = tokenize(
+      segment.slice((deleteVerb.index ?? 0) + deleteVerb[0].length),
+    ).filter((t) => !/^\/[a-z]+$/i.test(t));
+    const args = parsePsArgs(
+      tokens,
+      ["path", "literalpath", "filter", "include", "exclude", "credential"],
+      ["recurse", "force"],
+    );
+    const targets = [
+      ...splitComma([args.named.get("path") ?? args.named.get("literalpath")]),
+      ...args.positional.flatMap((t) => splitComma([t])),
+    ];
+    if (args.unknown || targets.length === 0) {
+      clearAllBindings(state);
+      return true;
+    }
+    for (const target of targets) {
       if (/[*?]/.test(target)) {
         // A wildcard delete clears the directory it ranges over.
         const dirPart = target.replace(/[\\/][^\\/]*[*?][^\\/]*$/, "");
@@ -1047,19 +1353,69 @@ function processFileWrite(
         clearBindingsUnder(state, target);
       }
     }
-    return positional.length > 0;
+    return true;
   }
 
-  const contentVerb = /\b(set-content|add-content|out-file|tee-object)\b/i;
-  if (contentVerb.test(segment)) {
-    const pathFlag = segment.match(
-      /(?:-path|-filepath|-literalpath)\s+["']?([^\s"';]+)/i,
+  // Content-write verbs and their standard PowerShell aliases (sc,
+  // ac, clc, ni, si, cli, tee). Short aliases only count in command
+  // position, so a path component named sc or ac is not a verb.
+  const contentVerb =
+    segment.match(
+      /^\s*(?:[&.]\s*)?(?:(?:[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)+\\)?)?(sc|ac|clc|ni|si|cli|tee)(?=\s|$)/i,
+    ) ??
+    segment.match(
+      /\b(set-content|add-content|clear-content|new-item|set-item|clear-item|out-file|tee-object)\b/i,
     );
-    const positional = tokenize(segment)
-      .slice(1)
-      .filter((t) => !t.startsWith("-"));
-    const target = pathFlag?.[1] ?? positional[0];
-    if (target) setBinding(state, target, null);
+  if (contentVerb?.[1]) {
+    const verbName = contentVerb[1].toLowerCase();
+    const tokens = tokenize(
+      segment.slice((contentVerb.index ?? 0) + contentVerb[0].length),
+    );
+    const args = parsePsArgs(
+      tokens,
+      [
+        "path",
+        "literalpath",
+        "filepath",
+        "value",
+        "itemtype",
+        "name",
+        "encoding",
+        "filter",
+        "include",
+        "exclude",
+        "credential",
+        "width",
+        "inputobject",
+        "delimiter",
+      ],
+      ["force", "passthru", "append", "nonewline", "notypeinformation"],
+    );
+    if (args.unknown) {
+      clearAllBindings(state);
+      return true;
+    }
+    let target =
+      args.named.get("path") ??
+      args.named.get("literalpath") ??
+      args.named.get("filepath") ??
+      args.positional[0];
+    const itemName = args.named.get("name");
+    if (
+      (verbName === "new-item" || verbName === "ni") &&
+      target !== undefined &&
+      itemName !== undefined &&
+      !/[\\/]/.test(itemName)
+    ) {
+      target = target.replace(/[\\/]?$/, "/") + itemName;
+    }
+    if (target === undefined || target === "") {
+      clearAllBindings(state);
+      return true;
+    }
+    for (const item of splitComma([target])) {
+      setBinding(state, item, null);
+    }
     return true;
   }
 
@@ -1332,7 +1688,7 @@ function processInvokeExpression(
   ctx: SegmentContext,
 ): boolean {
   const verb = segment.match(
-    /(?:^|[\s({;|&=])(iex|invoke-expression)(?=[\s(]|$)/i,
+    /(?:^|[\s({;|&=])(?:(?:[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)+\\)?)?(iex|invoke-expression)(?=[\s(]|$)/i,
   );
   if (!verb || verb.index === undefined) return false;
   const rest = segment.slice(verb.index + verb[0].length).trim();
@@ -1370,6 +1726,22 @@ function processSegment(
   let segment = segmentRaw.trim();
   if (segment === "") return;
 
+  // PowerShell backtick escapes (wu`sa.exe, /un`install, r`ni) are
+  // unescaped first, so the verb and arguments are analyzed as the
+  // command that actually runs. A backtick form that cannot be
+  // resolved in a segment touching the patch state is opaque and
+  // blocks a safe verdict instead of passing unexamined.
+  const unescaped = unescapeBackticks(segment);
+  segment = unescaped.text;
+  if (
+    unescaped.unresolved &&
+    /\/uninstall\b|\/kb:|\.(msu|cab)\b|\bKB\d{7}\b/i.test(segment) &&
+    !/^\s*(echo|write-host|write-output|printf)\b/i.test(segment)
+  ) {
+    markOpaque(state);
+    return;
+  }
+
   // Shell-level variables (%VAR% under cmd, $env:VAR under
   // PowerShell) resolve from ARG/ENV literals, like Dockerfile
   // substitution already applied to the instruction.
@@ -1378,16 +1750,23 @@ function processSegment(
 
   // Unwrap powershell/cmd wrappers so inner commands keep their order.
   const wrapper = segment.match(
-    /^(?:powershell|pwsh)(\.exe)?\b[^"']*-(?:command|c)\s+(.*)$/i,
+    /^(?:[&.]\s*)?(?:powershell|pwsh)(\.exe)?\b[^"']*-(?:command|comman|comma|comm|com|co|c)\s+(.*)$/i,
   );
-  const cmdWrapper = segment.match(/^cmd(\.exe)?\s+\/c\s+(.*)$/i);
-  const inner = wrapper?.[2] ?? cmdWrapper?.[2];
+  const bareWrapper = wrapper
+    ? null
+    : segment.match(
+        /^(?:[&.]\s*)?(?:powershell|pwsh)(\.exe)?(?:\s+-(?:noprofile|noninteractive|nologo|mta|sta|executionpolicy\s+\S+|windowstyle\s+\S+|version\s+\S+))*\s+(?![-])(.*)$/i,
+      );
+  const cmdWrapper = segment.match(
+    /^(?:[&.]\s*)?cmd(\.exe)?\s+\/[ck]\s+(.*)$/i,
+  );
+  const inner = wrapper?.[2] ?? bareWrapper?.[2] ?? cmdWrapper?.[2];
   if (inner !== undefined) {
     const quoted = inner.match(/^"([\s\S]*)"$/) ?? inner.match(/^'([\s\S]*)'$/);
     const body = quoted?.[1] ?? inner;
     processChain(state, body, {
       ...ctx,
-      shell: wrapper ? "powershell" : "cmd",
+      shell: wrapper || bareWrapper ? "powershell" : "cmd",
     });
     return;
   }
@@ -1519,6 +1898,10 @@ function processSegment(
     );
     const kbFlag = segment.match(/\/kb:?\s*(\d{7})\b/i);
     if (kbFlag?.[1]) explicit.push("KB" + kbFlag[1]);
+    const articleFlag = segment.match(
+      /-kbarticleid[:\s]\s*["']?(?:KB)?(\d{7})\b/i,
+    );
+    if (articleFlag?.[1]) explicit.push("KB" + articleFlag[1]);
     const boundTargets = packageFilesIn(segment)
       .map((file) => lookupBinding(state, file))
       .filter((kb): kb is string => kb !== undefined);
@@ -1545,7 +1928,7 @@ function processSegment(
 
   const verb = segment.match(INSTALL_VERB);
   if (!verb || verb.index === undefined) return;
-  if (/^start-process$/i.test(verb[0])) {
+  if (/^(start-process|saps)$/i.test(verb[0])) {
     if (!/\bwusa(\.exe)?\b/i.test(segment) && !/\.(msu|cab)\b/i.test(segment)) {
       return;
     }

@@ -94,7 +94,18 @@ including a directory destination), archive extraction (including
 `7z x -o<dest>`), `expand.exe` decompression, or a `ren`/`rename` of
 the file or its directory overwrites or moves the file, the binding
 is gone, and a directory COPY or ADD deletes every binding under its
-destination directory. Uninstalling through `wmic qfe ... call
+destination directory. The standard PowerShell aliases of those
+write verbs (`rni`, `mi`, `ri`, `cpi`, `sc`, `ac`, `irm` and the
+rest) are treated as the full cmdlet, in named, positional,
+heredoc, encoded and pipeline form, and a PowerShell backtick
+escape inside a verb or argument is unescaped before judging, so
+an escaped uninstall verb still negates; a backtick form that
+cannot be resolved in a command touching the patch state blocks a
+safe verdict. Windows path spellings that name the same file, an
+extended-length prefix or a trailing dot or space, are normalized
+before bindings are compared, and writing through an 8.3 short
+name (for example `UPDATE~1.MSU`) deletes a same-directory binding
+it may name. Uninstalling through `wmic qfe ... call
 uninstall` negates the exact KB, like `wusa /uninstall`. ARG and ENV literals declared in the stage
 are substituted when a COPY/ADD destination, WORKDIR or RUN path is
 judged, so `COPY evil/ ${APP}/` with `ARG APP=C:\app` deletes the
