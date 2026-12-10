@@ -939,3 +939,62 @@ test("exec-form, param, builder, junction, reflection traps exit 1", () => {
     assert.equal(JSON.parse(r.stdout).overall, "PATCHED", name);
   }
 });
+
+test("env concat and Environment builder traps exit 1", () => {
+  const sc =
+    "FROM mcr.microsoft.com/windows/servercore/iis:windowsservercore-ltsc2022\n";
+  const bound = "COPY KB5137287.msu C:\\app\\update.msu\n";
+  const install = "RUN wusa.exe C:\\app\\update.msu /quiet\n";
+  const ps = (inner) => `RUN powershell -Command "${inner}"\n`;
+  const cases = {
+    "env SystemDrive concat": ps("ri ($env:SystemDrive + '\\app\\update.msu')"),
+    "env windir concat": ps("ri ($env:windir + '\\..\\app\\update.msu')"),
+    "env SystemRoot concat": ps(
+      "ri ($env:SystemRoot + '\\..\\app\\update.msu')",
+    ),
+    "env ProgramFiles concat": ps(
+      "ri ($env:ProgramFiles + '\\..\\app\\update.msu')",
+    ),
+    "env quoted": ps('ri \\"$env:SystemDrive\\app\\update.msu\\"'),
+    "unknown env concat": ps("ri ($env:Whatever + '\\app\\update.msu')"),
+    "GetFolderPath Windows": ps(
+      "ri ([Environment]::GetFolderPath('Windows') + '\\..\\app\\update.msu')",
+    ),
+    "GetFolderPath enum": ps(
+      "ri ([Environment]::GetFolderPath([Environment+SpecialFolder]::Windows) + '\\..\\app\\update.msu')",
+    ),
+    "GetFolderPath System": ps(
+      "ri ([Environment]::GetFolderPath('System') + '\\..\\..\\app\\update.msu')",
+    ),
+    SystemDirectory: ps(
+      "ri ([Environment]::SystemDirectory + '\\..\\..\\app\\update.msu')",
+    ),
+    GetTempPath: ps(
+      "ri ([IO.Path]::GetTempPath() + '\\..\\..\\app\\update.msu')",
+    ),
+    GetCurrentDirectory: ps(
+      "ri ([IO.Directory]::GetCurrentDirectory() + '\\update.msu')",
+    ),
+  };
+  for (const [name, line] of Object.entries(cases)) {
+    const dir = tempTree({ Dockerfile: sc + bound + line + install });
+    const r = run(["scan", dir, "--json"]);
+    assert.equal(r.code, 1, name);
+    assert.equal(JSON.parse(r.stdout).overall, "AT-RISK", name);
+  }
+  const controls = {
+    "env concat elsewhere": ps("ri ($env:SystemDrive + '\\other\\x.msu')"),
+    "GetFolderPath elsewhere": ps(
+      "ri ([Environment]::GetFolderPath('Windows') + '\\other\\x.msu')",
+    ),
+    "SystemDirectory elsewhere": ps(
+      "ri ([Environment]::SystemDirectory + '\\other\\x.msu')",
+    ),
+  };
+  for (const [name, line] of Object.entries(controls)) {
+    const dir = tempTree({ Dockerfile: sc + bound + line + install });
+    const r = run(["scan", dir, "--json"]);
+    assert.equal(r.code, 0, name);
+    assert.equal(JSON.parse(r.stdout).overall, "PATCHED", name);
+  }
+});

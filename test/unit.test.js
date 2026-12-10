@@ -1945,3 +1945,98 @@ test("exec-form parity, function param, static builders, links, reflection", () 
     );
   }
 });
+
+test("env concat parity and Environment folder builders", () => {
+  const sc =
+    "FROM mcr.microsoft.com/windows/servercore/iis:windowsservercore-ltsc2022\n";
+  const bound = "COPY KB5137287.msu C:\\app\\update.msu\n";
+  const install = "RUN wusa.exe C:\\app\\update.msu /quiet\n";
+  const ps = (inner) => `RUN powershell -Command "${inner}"\n`;
+  const exec = (...argv) => "RUN " + JSON.stringify(argv) + "\n";
+  for (const run of [
+    // $env: in a parenthesized concat derives exactly like
+    // GetEnvironmentVariable, for every fixed Windows value.
+    ps("ri ($env:SystemDrive + '\\app\\update.msu')"),
+    ps("ri ($env:windir + '\\..\\app\\update.msu')"),
+    ps("ri ($env:SystemRoot + '\\..\\app\\update.msu')"),
+    ps("ri ($env:ProgramFiles + '\\..\\app\\update.msu')"),
+    ps("ri (${env:SystemDrive} + '\\app\\update.msu')"),
+    ps("ri ($env:systemdrive + '\\app\\update.msu')"),
+    // Quoted, assigned, splatted, combined and deleted forms.
+    ps('ri \\"$env:SystemDrive\\app\\update.msu\\"'),
+    exec("powershell", "-Command", 'ri "$env:SystemDrive\\app\\update.msu"'),
+    ps("$p = $env:SystemDrive + '\\app\\update.msu'; ri $p"),
+    ps("$p=@{Path=$env:SystemDrive+'\\app\\update.msu'}; ri @p"),
+    ps("[IO.File]::Delete($env:SystemDrive+'\\app\\update.msu')"),
+    ps("ri ([IO.Path]::Combine($env:SystemDrive,'app','update.msu'))"),
+    ps("ri (Join-Path $env:SystemDrive 'app\\update.msu')"),
+    ps("Copy-Item evil.msu ($env:SystemDrive+'\\app\\update.msu')"),
+    // An environment name with no fixed value blocks safe.
+    ps("ri ($env:Whatever + '\\app\\update.msu')"),
+    // GetFolderPath in string, enum and numeric form, and the
+    // SystemDirectory property, fold to their fixed paths.
+    ps(
+      "ri ([Environment]::GetFolderPath('Windows') + '\\..\\app\\update.msu')",
+    ),
+    ps(
+      "ri ([Environment]::GetFolderPath([Environment+SpecialFolder]::Windows) + '\\..\\app\\update.msu')",
+    ),
+    ps(
+      "ri ([Environment]::GetFolderPath('System') + '\\..\\..\\app\\update.msu')",
+    ),
+    ps(
+      "ri ([Environment]::GetFolderPath([System.Environment+SpecialFolder]::System) + '\\..\\..\\app\\update.msu')",
+    ),
+    ps("ri ([Environment]::GetFolderPath(36) + '\\..\\app\\update.msu')"),
+    ps("ri ([Environment]::SystemDirectory + '\\..\\..\\app\\update.msu')"),
+    ps(
+      "ri ([IO.Path]::Combine([Environment]::GetFolderPath('Windows'),'..','app','update.msu'))",
+    ),
+    // Builders with no derivable value block a safe verdict.
+    ps(
+      "ri ([Environment]::GetFolderPath('UserProfile') + '\\app\\update.msu')",
+    ),
+    ps("ri ([IO.Path]::GetTempPath() + '\\..\\..\\app\\update.msu')"),
+    ps("ri ([IO.Directory]::GetCurrentDirectory() + '\\update.msu')"),
+    ps("ri ([Environment]::CurrentDirectory + '\\update.msu')"),
+    // A known WORKDIR or declared TMP makes them derivable.
+    "WORKDIR C:\\app\n" +
+      ps("ri ([IO.Directory]::GetCurrentDirectory() + '\\update.msu')"),
+    "ENV TMP=C:\\app\n" + ps("ri ([IO.Path]::GetTempPath() + '\\update.msu')"),
+  ]) {
+    const df = sc + bound + run + install;
+    assert.deepEqual(dockerfileKbInstalls(df), [], run);
+    assert.equal(judgeDockerfile(df).verdict, "AT-RISK", run);
+  }
+  // Installing through the same derived path still counts.
+  for (const run of [
+    ps("wusa.exe ($env:SystemDrive+'\\app\\update.msu') /quiet"),
+    ps(
+      "wusa.exe ([Environment]::GetFolderPath('Windows')+'\\..\\app\\update.msu') /quiet",
+    ),
+  ]) {
+    assert.equal(judgeDockerfile(sc + bound + run).verdict, "PATCHED", run);
+  }
+  // Controls: the same forms elsewhere, and read-only uses of an
+  // underivable builder, keep the bound file proven.
+  for (const run of [
+    ps("ri ($env:SystemDrive + '\\other\\x.msu')"),
+    ps("ri ($env:windir + '\\other\\x.msu')"),
+    exec("powershell", "-Command", 'ri "$env:SystemDrive\\other\\x.msu"'),
+    ps("$p = $env:SystemDrive + '\\other\\x.msu'; ri $p"),
+    ps("ri ([IO.Path]::Combine($env:SystemDrive,'other','x.msu'))"),
+    ps("ri ([Environment]::GetFolderPath('Windows') + '\\other\\x.msu')"),
+    ps("ri ([Environment]::GetFolderPath('System') + '\\other\\x.msu')"),
+    ps("ri ([Environment]::SystemDirectory + '\\other\\x.msu')"),
+    "WORKDIR C:\\other\n" +
+      ps("ri ([IO.Directory]::GetCurrentDirectory() + '\\x.msu')"),
+    ps("Write-Host ([IO.Path]::GetTempPath())"),
+    ps("Write-Host $env:Whatever"),
+  ]) {
+    assert.deepEqual(
+      dockerfileKbInstalls(sc + bound + run + install),
+      ["KB5137287"],
+      run,
+    );
+  }
+});

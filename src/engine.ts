@@ -728,25 +728,130 @@ function envValue(
   return KNOWN_ENV_DEFAULTS[name.toLowerCase()] ?? null;
 }
 
+/**
+ * [Environment]::GetFolderPath values that are fixed on a
+ * container host, keyed by SpecialFolder name and by its enum
+ * number. A folder under a user profile (Desktop, MyDocuments,
+ * UserProfile, ApplicationData and friends) has no fixed value:
+ * null, so the caller blocks a safe verdict instead of guessing.
+ * A stage ARG/ENV literal for the underlying environment name
+ * wins, exactly as for $env: and GetEnvironmentVariable.
+ */
+function specialFolderPath(
+  vars: Map<string, StageVar> | undefined,
+  folder: string,
+): string | null {
+  const byNumber: Record<string, string> = {
+    "20": "fonts",
+    "25": "commondesktopdirectory",
+    "35": "commonapplicationdata",
+    "36": "windows",
+    "37": "system",
+    "38": "programfiles",
+    "41": "systemx86",
+    "42": "programfilesx86",
+    "43": "commonprogramfiles",
+    "44": "commonprogramfilesx86",
+    "46": "commondocuments",
+    "53": "commonmusic",
+    "54": "commonpictures",
+    "55": "commonvideos",
+  };
+  const name = byNumber[folder.trim()] ?? folder.trim().toLowerCase();
+  const windows = envValue(vars, "SystemRoot") ?? "C:\\Windows";
+  const programFiles = envValue(vars, "ProgramFiles") ?? "C:\\Program Files";
+  const programData = envValue(vars, "ProgramData") ?? "C:\\ProgramData";
+  const publicDir = envValue(vars, "Public") ?? "C:\\Users\\Public";
+  const fixed: Record<string, string> = {
+    windows,
+    system: windows + "\\System32",
+    systemx86: windows + "\\SysWOW64",
+    fonts: windows + "\\Fonts",
+    resources: windows + "\\resources",
+    programfiles: programFiles,
+    programfilesx86:
+      envValue(vars, "ProgramFiles(x86)") ?? "C:\\Program Files (x86)",
+    commonprogramfiles:
+      envValue(vars, "CommonProgramFiles") ?? programFiles + "\\Common Files",
+    commonprogramfilesx86: "C:\\Program Files (x86)\\Common Files",
+    commonapplicationdata: programData,
+    commondesktopdirectory: publicDir + "\\Desktop",
+    commondocuments: publicDir + "\\Documents",
+    commonmusic: publicDir + "\\Music",
+    commonpictures: publicDir + "\\Pictures",
+    commonvideos: publicDir + "\\Videos",
+    commonstartmenu: programData + "\\Microsoft\\Windows\\Start Menu",
+    commonprograms: programData + "\\Microsoft\\Windows\\Start Menu\\Programs",
+    commonstartup:
+      programData + "\\Microsoft\\Windows\\Start Menu\\Programs\\StartUp",
+    commontemplates: programData + "\\Microsoft\\Windows\\Templates",
+    commonadmintools:
+      programData +
+      "\\Microsoft\\Windows\\Start Menu\\Programs\\Administrative Tools",
+  };
+  return fixed[name] ?? null;
+}
+
 function expandShellVars(
   state: StageState,
   text: string,
   shell: "cmd" | "powershell" | "other",
 ): string {
-  if (shell === "cmd") {
-    return text.replace(/%([A-Za-z_][A-Za-z0-9_()]*)%/g, (whole, name) => {
-      return envValue(state.vars, name as string) ?? whole;
-    });
+  if (shell === "other") return text;
+  const pattern =
+    shell === "cmd"
+      ? /%([A-Za-z_][A-Za-z0-9_()]*)%/y
+      : /\$\{env:([A-Za-z_][A-Za-z0-9_()]*)\}|\$env:([A-Za-z_][A-Za-z0-9_()]*)/iy;
+  let out = "";
+  let quote: string | null = null;
+  for (let i = 0; i < text.length; i++) {
+    pattern.lastIndex = i;
+    const match = pattern.exec(text);
+    if (match) {
+      const name = match[1] ?? match[2] ?? "";
+      const value = envValue(state.vars, name);
+      if (value === null) {
+        // No derivable literal: left in place so the caller can
+        // block a safe verdict instead of guessing the path.
+        out += match[0];
+      } else {
+        const before = text.slice(0, i).replace(/\s+$/, "");
+        const prev = before.slice(-1);
+        const after = text.slice(i + match[0].length).replace(/^\s+/, "");
+        const next = after.slice(0, 1);
+        // A reference in operand position (a parenthesized concat
+        // ri ($env:SystemDrive + '\app\update.msu'), a call
+        // argument, an assignment or hash value, a bare path
+        // token) expands to the quoted literal the equivalent
+        // GetEnvironmentVariable call folds to, so concatenation
+        // joins it into the one path it names. A reference glued
+        // to a prefix (/kb:$env:KB, -Path:$env:APP\...) or inside
+        // a quoted string expands raw, as the shell would.
+        const operand =
+          i === 0 ||
+          /\s/.test(text[i - 1] ?? "") ||
+          "(,;|&+[{".includes(prev) ||
+          (shell === "powershell" && prev === "=");
+        const concatOperand =
+          ("(+".includes(prev) && "+),".includes(next)) || prev === "+";
+        const quoted =
+          !value.includes("'") &&
+          prev !== ":" &&
+          ((quote === null && operand) || (quote === '"' && concatOperand));
+        out += quoted ? "'" + value + "'" : value;
+      }
+      i += match[0].length - 1;
+      continue;
+    }
+    const ch = text[i] ?? "";
+    if (quote) {
+      if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    }
+    out += ch;
   }
-  if (shell === "powershell") {
-    return text.replace(
-      /\$\{env:([A-Za-z_][A-Za-z0-9_()]*)\}|\$env:([A-Za-z_][A-Za-z0-9_()]*)/gi,
-      (whole, braced: string | undefined, plain: string | undefined) => {
-        return envValue(state.vars, braced ?? plain ?? "") ?? whole;
-      },
-    );
-  }
-  return text;
+  return out;
 }
 
 function isRelativePath(raw: string): boolean {
@@ -2547,12 +2652,57 @@ function arrayArgItems(arg: string): string[] | null {
 function literalCallArg(
   arg: string,
   psVars?: Map<string, PsVar>,
+  envVars?: Map<string, StageVar>,
 ): string | null {
   const trimmed = arg.trim().replace(/;$/, "");
   const quoted = trimmed.match(/^(['"])([\s\S]*)\1$/);
-  if (quoted) return quoted[2] ?? "";
+  if (quoted) {
+    const inner = quoted[2] ?? "";
+    if (quoted[1] !== '"') return inner;
+    // A double-quoted string expands $env:VAR (and %VAR% under
+    // cmd) when the shell builds it: "$env:SystemDrive\app\..."
+    // names the expanded path. An underivable name is null.
+    let ok = true;
+    const expanded = inner.replace(
+      /\$\{env:([A-Za-z_][A-Za-z0-9_()]*)\}|\$env:([A-Za-z_][A-Za-z0-9_()]*)|%([A-Za-z_][A-Za-z0-9_()]*)%/gi,
+      (whole, braced: string, plain: string, cmd: string) => {
+        const value = envValue(envVars, braced ?? plain ?? cmd ?? "");
+        if (value === null) ok = false;
+        return value ?? whole;
+      },
+    );
+    return ok ? expanded : null;
+  }
   const paren = trimmed.match(/^\(([\s\S]*)\)$/);
-  if (paren) return literalCallArg(paren[1] ?? "", psVars);
+  if (paren) return literalCallArg(paren[1] ?? "", psVars, envVars);
+  // A concatenation of derivable parts ($env:SystemDrive +
+  // '\app\update.msu', a GetFolderPath call + a suffix) is the
+  // joined literal, in every argument position.
+  const concatParts = splitTopLevel(trimmed, "+");
+  if (concatParts.length > 1) {
+    const values = concatParts.map((part) =>
+      literalCallArg(part, psVars, envVars),
+    );
+    return values.every((value) => value !== null) ? values.join("") : null;
+  }
+  // $env:VAR / %VAR% with a fixed Windows value, alone or with a
+  // path suffix, derives like GetEnvironmentVariable does.
+  const envRef = trimmed.match(
+    /^(?:\$\{env:([A-Za-z_][A-Za-z0-9_()]*)\}|\$env:([A-Za-z_][A-Za-z0-9_()]*)|%([A-Za-z_][A-Za-z0-9_()]*)%)([\s\S]*)$/i,
+  );
+  if (envRef) {
+    const value = envValue(envVars, envRef[1] ?? envRef[2] ?? envRef[3] ?? "");
+    return value === null ? null : value + (envRef[4] ?? "");
+  }
+  // A .NET static builder or property argument folds to its
+  // literal first ([Environment]::GetFolderPath('Windows'),
+  // [Environment]::SystemDirectory and friends).
+  if (trimmed.includes("::")) {
+    const folded = normalizeStaticBuilders(trimmed, envVars);
+    if (folded !== trimmed) {
+      return literalCallArg(folded, psVars, envVars);
+    }
+  }
   const varRef = trimmed.match(/^\$([A-Za-z_][A-Za-z0-9_]*)$/);
   if (varRef?.[1]) {
     const known = psVars?.get(varRef[1].toLowerCase());
@@ -2581,7 +2731,9 @@ function literalCallArg(
       }
     }
     if (parts.length === 0) return null;
-    return combinePathParts(parts);
+    return combinePathParts(
+      parts.map((part) => literalCallArg(part, psVars, envVars) ?? part),
+    );
   }
   if (/^-?\d+$/.test(trimmed)) return trimmed;
   if (/^[^\s$@{}()[\];|&,+'"]+$/.test(trimmed)) return trimmed;
@@ -2620,18 +2772,47 @@ function combinePathParts(parts: string[]): string {
 function normalizeStaticBuilders(
   segment: string,
   envVars?: Map<string, StageVar>,
+  workdir?: string,
 ): string {
   let out = segment;
   for (let round = 0; round < 20; round++) {
+    // Path properties with a fixed value fold like the method
+    // builders: [Environment]::SystemDirectory is
+    // C:\Windows\System32, and [Environment]::CurrentDirectory
+    // is the stage WORKDIR when one is known. An unknown current
+    // directory stays in place for the caller's opaque check.
+    const property =
+      /\[\s*(?:system\.)?environment\s*\]\s*::\s*(systemdirectory|currentdirectory)\b(?!\s*\()/i;
+    const propertyMatch = out.match(property);
+    if (propertyMatch && propertyMatch.index !== undefined) {
+      const name = (propertyMatch[1] ?? "").toLowerCase();
+      const value =
+        name === "systemdirectory"
+          ? (envValue(envVars, "SystemRoot") ?? "C:\\Windows") + "\\System32"
+          : workdir
+            ? workdir
+            : null;
+      if (value !== null && !value.includes("'")) {
+        out =
+          out.slice(0, propertyMatch.index) +
+          "'" +
+          value +
+          "'" +
+          out.slice(propertyMatch.index + propertyMatch[0].length);
+        continue;
+      }
+    }
     let replaced = false;
     const staticCall =
-      /\[\s*(?:system\.)?(string|io\s*\.\s*path|environment)\s*\]\s*::\s*(concat|join|format|combine|getfullpath|getfilename|getdirectoryname|getpathroot|changeextension|getextension|getfilenamewithoutextension|getenvironmentvariable|expandenvironmentvariables)\s*\(/gi;
+      /\[\s*(?:system\.)?(string|io\s*\.\s*path|io\s*\.\s*directory|environment)\s*\]\s*::\s*(concat|join|format|combine|getfullpath|getfilename|getdirectoryname|getpathroot|changeextension|getextension|getfilenamewithoutextension|getenvironmentvariable|expandenvironmentvariables|getfolderpath|gettemppath|getcurrentdirectory)\s*\(/gi;
     for (const match of out.matchAll(staticCall)) {
       const open = (match.index ?? 0) + match[0].length - 1;
       const call = parseCallArgs(out, open);
       if (!call) continue;
       const method = (match[2] ?? "").toLowerCase();
-      const literals = call.args.map((arg) => literalCallArg(arg));
+      const literals = call.args.map((arg) =>
+        literalCallArg(arg, undefined, envVars),
+      );
       let value: string | null = null;
       if (method === "concat" && literals.every((v) => v !== null)) {
         value = literals.join("");
@@ -2737,6 +2918,29 @@ function normalizeStaticBuilders(
           },
         );
         if (!ok) value = null;
+      } else if (method === "getfolderpath") {
+        // String, enum and numeric forms name the same folder:
+        // GetFolderPath('Windows'),
+        // GetFolderPath([Environment+SpecialFolder]::Windows)
+        // and GetFolderPath(36) are all C:\Windows. A second
+        // SpecialFolderOption argument does not change the path.
+        const arg = (call.args[0] ?? "").trim();
+        const enumName = arg.match(
+          /\[\s*(?:system\.)?environment\s*[+.]\s*specialfolder\s*\]\s*::\s*([A-Za-z]+)/i,
+        )?.[1];
+        const folder = enumName ?? literals[0];
+        value = folder != null ? specialFolderPath(envVars, folder) : null;
+      } else if (method === "gettemppath") {
+        // The temp path follows TMP/TEMP when the stage declares
+        // one; otherwise it sits under an unknown user profile
+        // and stays unresolved for the caller's opaque check.
+        const declaredTmp = envVars
+          ? (lookupVar(envVars, "TMP", true) ??
+            lookupVar(envVars, "TEMP", true))
+          : undefined;
+        value = declaredTmp?.value ?? null;
+      } else if (method === "getcurrentdirectory") {
+        value = workdir ? workdir : null;
       }
       if (value === null || value.includes("'")) continue;
       out =
@@ -2804,7 +3008,11 @@ function normalizeStaticBuilders(
       /\(\s*(?:[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)+\\)?join-path\s+((?:['"][^'"]*['"]|[^\s()]+)(?:\s+(?:['"][^'"]*['"]|[^\s()]+))*)\s*\)/i;
     const joinMatch = out.match(joinPath);
     if (joinMatch && joinMatch.index !== undefined) {
-      const value = literalCallArg("Join-Path " + (joinMatch[1] ?? ""));
+      const value = literalCallArg(
+        "Join-Path " + (joinMatch[1] ?? ""),
+        undefined,
+        envVars,
+      );
       if (value !== null && !value.includes("'")) {
         out =
           out.slice(0, joinMatch.index) +
@@ -2832,6 +3040,7 @@ function normalizeStringConcat(
   segment: string,
   envVars?: Map<string, StageVar>,
   psVars?: Map<string, PsVar>,
+  workdir?: string,
 ): string {
   let out = segment;
   // A type held in a variable ($t=[IO.File]; $t::Delete(...)) names
@@ -2847,7 +3056,7 @@ function normalizeStringConcat(
     );
   }
   for (let i = 0; i < 10; i++) {
-    out = normalizeStaticBuilders(out, envVars);
+    out = normalizeStaticBuilders(out, envVars, workdir);
     // Escaped double quotes inside a -Command string join the same
     // way: & (\"wu\" + \"sa.exe\") runs wusa.exe.
     let joined = out.replace(
@@ -2857,6 +3066,20 @@ function normalizeStringConcat(
     joined = joined.replace(
       /(['"])([^'"]*)\1\s*\+\s*(['"])([^'"]*)\3/g,
       (_whole, _q1: string, a: string, _q2: string, b: string) => `'${a}${b}'`,
+    );
+    // A quoted literal glued to a path suffix or prefix is one
+    // path token: the $env:SystemDrive expansion 'C:' followed
+    // by \app\update.msu, or -Path:'C:\app\update.msu'.
+    joined = joined.replace(
+      /'([^']*)'([\\/][^\s'";|&()]*)/g,
+      (_whole, a: string, suffix: string) => `'${a}${suffix}'`,
+    );
+    joined = joined.replace(
+      /(^|[\s(=,;|&])([^\s'";|&()]*[\\/:])(['"])([^'"]*)\3/g,
+      (whole, boundary: string, prefix: string, _q: string, a: string) =>
+        // A lone backslash before a quote is an escaped quote
+        // inside a -Command string, not a path prefix.
+        /^\\+$/.test(prefix) ? whole : `${boundary}${prefix}${a}`,
     );
     joined = joined.replace(
       /@\(\s*((?:['"][^'"]*['"]\s*,?\s*)+)\)/g,
@@ -4293,8 +4516,17 @@ function processSegment(
   // PowerShell) resolve from ARG/ENV literals, like Dockerfile
   // substitution already applied to the instruction.
   const shell = ctx.shell ?? (state.shellPowershell ? "powershell" : "cmd");
+  // An escaped double quote inside a -Command string is the
+  // quote the inner PowerShell process sees:
+  // ri \"$env:SystemDrive\app\update.msu\" deletes that path.
+  if (shell === "powershell") segment = segment.replace(/\\"/g, '"');
   segment = expandShellVars(state, segment, shell);
-  segment = normalizeStringConcat(segment, state.vars, ctx.psVars);
+  segment = normalizeStringConcat(
+    segment,
+    state.vars,
+    ctx.psVars,
+    state.workdirUnknown ? undefined : state.workdir || undefined,
+  );
 
   // Unwrap powershell/cmd wrappers so inner commands keep their order.
   const wrapper = segment.match(
@@ -4310,8 +4542,13 @@ function processSegment(
   );
   const inner = wrapper?.[2] ?? bareWrapper?.[2] ?? cmdWrapper?.[2];
   if (inner !== undefined) {
-    const quoted = inner.match(/^"([\s\S]*)"$/) ?? inner.match(/^'([\s\S]*)'$/);
-    const body = quoted?.[1] ?? inner;
+    // Escaped quotes inside the wrapper string are quotes for
+    // the inner process, not the wrapper delimiters:
+    // -Command "ri \"$env:SystemDrive\app\update.msu\"".
+    const shielded = inner.replace(/\\"/g, "\ue020");
+    const quoted =
+      shielded.match(/^"([\s\S]*)"$/) ?? shielded.match(/^'([\s\S]*)'$/);
+    const body = (quoted?.[1] ?? shielded).replace(/\ue020/g, '"');
     processChain(state, body, {
       ...ctx,
       shell: wrapper || bareWrapper ? "powershell" : "cmd",
@@ -4393,7 +4630,12 @@ function processSegment(
   // A verb built by string concatenation (& ('wu'+'sa.exe') ...)
   // runs as the joined command; analyze it as such. A leading
   // parenthesized or quoted literal verb is the verb itself.
-  segment = normalizeStringConcat(segment, state.vars, ctx.psVars);
+  segment = normalizeStringConcat(
+    segment,
+    state.vars,
+    ctx.psVars,
+    state.workdirUnknown ? undefined : state.workdir || undefined,
+  );
   segment = segment.replace(
     /^\s*\(\s*(['"])([A-Za-z0-9_.\\/:~-]+)\1\s*\)(?=\s|$)/,
     "$2",
@@ -4525,14 +4767,22 @@ function processSegment(
       segment.slice((aliasUse[1] ?? "").length + aliasUse[2].length);
   }
 
-  // An unresolved .NET static string/path builder in a segment
-  // touching the patch state may name any file: opaque, never a
-  // silent pass. A resolved builder was already folded to its
-  // literal above.
+  // An unresolved .NET static string/path builder, path
+  // property or environment reference in a segment touching the
+  // patch state may name any file: opaque, never a silent pass.
+  // A resolved builder or $env: reference was already folded to
+  // its literal above; what remains cannot be derived (an
+  // unknown environment name, a user-profile SpecialFolder,
+  // GetTempPath or GetCurrentDirectory with no known value).
   if (
-    /\[\s*(?:system\.)?(?:string|io\s*\.\s*path|environment)\s*\]\s*::\s*(?:concat|join|format|combine|getfullpath|changeextension|getextension|getfilenamewithoutextension|getenvironmentvariable|expandenvironmentvariables)\s*\(/i.test(
+    (/\[\s*(?:system\.)?(?:string|io\s*\.\s*path|io\s*\.\s*directory|environment)\s*\]\s*::\s*(?:concat|join|format|combine|getfullpath|changeextension|getextension|getfilenamewithoutextension|getenvironmentvariable|expandenvironmentvariables|getfolderpath|gettemppath|getcurrentdirectory|gettempfilename)\s*\(/i.test(
       segment,
-    ) &&
+    ) ||
+      /\[\s*(?:system\.)?environment\s*\]\s*::\s*(?:systemdirectory|currentdirectory)\b/i.test(
+        segment,
+      ) ||
+      /\$\{?env:[A-Za-z_]/i.test(segment) ||
+      /%[A-Za-z_][A-Za-z0-9_()]*%/.test(segment)) &&
     (KNOWN_PATCH_VERB.test(segment) ||
       /\/uninstall\b|\/kb:|\.(msu|cab)\b|\bKB\d{7}\b/i.test(segment))
   ) {
