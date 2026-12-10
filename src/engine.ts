@@ -3726,6 +3726,33 @@ function normalizeStringConcat(
       },
     );
   }
+  // A $('...') subexpression or ('...') group inside a
+  // double-quoted string executes/interpolates there: unwrapping
+  // it to a single-quoted literal would break the one path the
+  // string names ("C:\app\$('update.msu')" would become
+  // "C:\app\'update.msu'"). Leave those forms for the builder
+  // fold, which derives every subexpression in the string, at
+  // any position and in any number, or blocks a safe verdict.
+  // An escaped \" is the inner string delimiter of a -Command
+  // wrapper, not the end of the outer quoted text.
+  const insideDoubleQuotes = (text: string, offset: number): boolean => {
+    let quote: string | null = null;
+    for (let i = 0; i < offset; i++) {
+      const ch = text[i] ?? "";
+      if (quote === '"') {
+        if (ch === "`") i += 1;
+        else if (ch === '"' && text[i - 1] !== "\\") quote = null;
+      } else if (quote === "'") {
+        if (ch === "'") {
+          if (text[i + 1] === "'") i += 1;
+          else quote = null;
+        }
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      }
+    }
+    return quote === '"';
+  };
   for (let i = 0; i < 10; i++) {
     out = normalizeStaticBuilders(out, envVars, workdir);
     // A [string] cast or a .ToString() suffix on a literal
@@ -3784,13 +3811,15 @@ function normalizeStringConcat(
     );
     joined = joined.replace(
       /\$\(\s*(['"])([^'"]*)\1\s*\)/g,
-      (_whole, _q: string, a: string) => `'${a}'`,
+      (whole, _q: string, a: string, offset: number, text: string) =>
+        insideDoubleQuotes(text, offset) ? whole : `'${a}'`,
     );
     // A parenthesized literal argument unwraps, but a method-call
     // argument (FromBase64String('...')) keeps its parentheses.
     joined = joined.replace(
       /\(\s*(['"])([^'"]*)\1\s*\)/g,
       (whole, _q: string, a: string, offset: number, text: string) => {
+        if (insideDoubleQuotes(text, offset)) return whole;
         const before = text.slice(0, offset);
         // A method-call argument keeps its parentheses, including
         // the spaced form [IO.File]::Delete ('path'); a cmdlet

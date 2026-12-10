@@ -174,7 +174,16 @@ string interpolates the value it returns, exactly like the
 concatenation form (`ri "$((Get-Content
 env:SystemDrive))\app\update.msu"`, `$a=$env:SystemDrive; ri
 "$((Get-Variable a).Value)\app\update.msu"`, and
-`ri "$((gl).Path)\update.msu"` under a known WORKDIR), and a
+`ri "$((gl).Path)\update.msu"` under a known WORKDIR). Every
+subexpression in the string derives, at the start, middle or
+end and in any number, a literal included
+(`ri "C:\app\$('update.msu')"`,
+`ri "$('C:\app')\$('update.msu')"`), and the braced env and
+`GetEnvironmentVariable` forms derive inside a subexpression
+like the unbraced and concatenation forms
+(`ri "$(${env:SystemDrive})\app\update.msu"`,
+`ri "$([Environment]::GetEnvironmentVariable('SystemDrive'))\app\update.msu"`),
+and a
 `[string]` cast or a `.ToString()` suffix on any builder,
 prefix variable or bound argument names the same string form
 (`ri ([string](gc env:SystemDrive) + '\app\update.msu')`,
@@ -187,7 +196,9 @@ for the current location, `gi`, `gci`, `gv`, `gc`), and a
 location those forms and plain relative paths resolve at,
 including a relative target resolved against the current
 location (`WORKDIR C:\` then `cd app; ri update.msu`, and
-the `sl`, `chdir` and `pushd` alias forms). A builder or scriptblock
+the `sl`, `chdir` and `pushd` alias forms), and a relative
+target through a quoted subexpression (`cd "$('app')";
+ri update.msu`). A builder or scriptblock
 payload that cannot be derived blocks a safe verdict, including
 an environment name with no fixed value, a user-profile
 SpecialFolder, `[IO.Path]::GetTempPath()` with no declared

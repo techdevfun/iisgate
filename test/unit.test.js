@@ -2333,3 +2333,73 @@ test("subexpression builders, cast/ToString and relative cd derive or block safe
     );
   }
 });
+
+test("subexpression at any position, braced env and quoted cd derive or block safe", () => {
+  const sc =
+    "FROM mcr.microsoft.com/windows/servercore/iis:windowsservercore-ltsc2022\n";
+  const bound = "COPY KB5137287.msu C:\\app\\update.msu\n";
+  const install = "RUN wusa.exe C:\\app\\update.msu /quiet\n";
+  const ps = (inner) => `RUN powershell -Command "${inner}"\n`;
+  for (const run of [
+    // Every $(...) in a double-quoted string derives, at the
+    // start, middle or end and in any number, literal included.
+    ps("ri \\\"C:\\app\\$('update.msu')\\\""),
+    ps("$a='C:'; ri \\\"$($a)\\app\\$('update.msu')\\\""),
+    ps("ri \\\"$('C:\\app')\\$('update.msu')\\\""),
+    ps("ri \\\"C:\\$('app')\\update.msu\\\""),
+    ps("ri \\\"$('C:')\\$('app')\\$('update.msu')\\\""),
+    ps("$f='update.msu'; ri \\\"C:\\app\\$($f)\\\""),
+    ps("$b=\\\"C:\\app\\$('update.msu')\\\"; ri $b"),
+    ps("[IO.File]::Delete(\\\"C:\\app\\$('update.msu')\\\")"),
+    // Braced env and GetEnvironmentVariable inside a
+    // subexpression derive like the unbraced/concat forms.
+    ps('ri \\"$(${env:SystemDrive})\\app\\update.msu\\"'),
+    ps(
+      "ri \\\"$([Environment]::GetEnvironmentVariable('SystemDrive'))\\app\\update.msu\\\"",
+    ),
+    ps(
+      "ri \\\"$([System.Environment]::GetEnvironmentVariable('SystemDrive'))\\app\\$('update.msu')\\\"",
+    ),
+    // A relative cd/Set-Location target through a quoted
+    // subexpression resolves against the current location.
+    "WORKDIR C:\\\\\n" + ps("cd \\\"$('app')\\\"; ri update.msu"),
+    "WORKDIR C:\\\\\n" + ps("Set-Location \\\"$('app')\\\"; ri update.msu"),
+    "WORKDIR C:\\\\\n" + ps("sl \\\"$('app')\\\"; ri update.msu"),
+    "WORKDIR C:\\\\\n" + ps("pushd \\\"$('app')\\\"; ri update.msu"),
+    "WORKDIR C:\\\\\n" + ps("$d='app'; cd \\\"$($d)\\\"; ri update.msu"),
+    // Underivable forms block a safe verdict, never pass.
+    ps('ri \\"C:\\app\\$($zz)\\"'),
+    ps("ri \\\"$('C:\\app')\\$((Get-Content env:Whatever))\\\""),
+    ps('ri \\"$(${env:Whatever})\\app\\update.msu\\"'),
+    ps(
+      "ri \\\"$([Environment]::GetEnvironmentVariable('Whatever'))\\app\\update.msu\\\"",
+    ),
+    "WORKDIR C:\\\\\n" +
+      ps('cd \\"$((Get-Content env:Whatever))\\"; ri update.msu'),
+  ]) {
+    const df = sc + bound + run + install;
+    assert.deepEqual(dockerfileKbInstalls(df), [], run);
+    assert.equal(judgeDockerfile(df).verdict, "AT-RISK", run);
+  }
+  // Controls: the same forms elsewhere keep the bound file
+  // proven, a read-only use writes nothing, and single quotes
+  // that are literal text in the string name a different file.
+  for (const run of [
+    ps("ri \\\"C:\\other\\$('x.msu')\\\""),
+    ps("ri \\\"$('C:\\other')\\$('x.msu')\\\""),
+    ps('ri \\"$(${env:SystemDrive})\\other\\x.msu\\"'),
+    ps(
+      "ri \\\"$([Environment]::GetEnvironmentVariable('SystemDrive'))\\other\\x.msu\\\"",
+    ),
+    "WORKDIR C:\\\\\n" + ps("cd \\\"$('other')\\\"; ri x.msu"),
+    "WORKDIR C:\\\\\n" + ps("cd \\\"$('app')\\\"; ri x.msu"),
+    ps("[IO.File]::Exists(\\\"C:\\app\\$('update.msu')\\\")"),
+    ps("ri \\\"C:\\app\\'update.msu'\\\""),
+  ]) {
+    assert.deepEqual(
+      dockerfileKbInstalls(sc + bound + run + install),
+      ["KB5137287"],
+      run,
+    );
+  }
+});
