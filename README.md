@@ -198,7 +198,24 @@ including a relative target resolved against the current
 location (`WORKDIR C:\` then `cd app; ri update.msu`, and
 the `sl`, `chdir` and `pushd` alias forms), and a relative
 target through a quoted subexpression (`cd "$('app')";
-ri update.msu`). A builder or scriptblock
+ri update.msu`). A string built by a PowerShell operator
+derives in every one of those positions, at the start, middle
+or end of a double-quoted string, in an assignment, in
+exec-form, as a `cd`/`Set-Location` target, in a concatenation
+and in direct parenthesized form: `-replace`, `-creplace` and
+`-ireplace` over a plain pattern
+(`ri "C:\app\$('update.txt' -replace 'txt','msu')"`,
+`cd "$('axp' -replace 'x','p')"; ri update.msu`), the `-f`
+format operator (`ri "C:\app\$('{0}' -f 'update.msu')"`,
+`cd "$('{0}' -f 'app')"; ri update.msu`,
+`ri (('C:\app\{0}' -f 'update.msu'))`), and `-join` over
+literal items. A piped string derives the same way as a piped
+literal, variable or `Get-Item` path
+(`"C:\app\$('update.msu')" | ri`,
+`"$('C:\app\update.msu')" | ri`). An operator expression
+whose operands cannot be derived, a regex `-replace` pattern
+or a `-f` format spec blocks a safe verdict instead of
+guessing the path. A builder or scriptblock
 payload that cannot be derived blocks a safe verdict, including
 an environment name with no fixed value, a user-profile
 SpecialFolder, `[IO.Path]::GetTempPath()` with no declared

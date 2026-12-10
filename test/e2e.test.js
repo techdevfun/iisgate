@@ -1191,3 +1191,115 @@ test("subexpression, cast/ToString and relative cd traps exit 1", () => {
     assert.equal(JSON.parse(r.stdout).overall, "PATCHED", name);
   }
 });
+
+test("operator-built strings and pipeline strings derive or block safe", () => {
+  const sc =
+    "FROM mcr.microsoft.com/windows/servercore/iis:windowsservercore-ltsc2022\n";
+  const bound = "COPY KB5137287.msu C:\\app\\update.msu\n";
+  const install = "RUN wusa.exe C:\\app\\update.msu /quiet\n";
+  const ps = (inner) => `RUN powershell -Command "${inner}"\n`;
+  const cases = {
+    "replace suffix subexpression": ps(
+      "ri \\\"C:\\app\\$('update.txt' -replace 'txt','msu')\\\"",
+    ),
+    "replace whole subexpression": ps(
+      "ri \\\"$('C:\\app\\update.txt' -replace 'txt','msu')\\\"",
+    ),
+    "creplace suffix subexpression": ps(
+      "ri \\\"C:\\app\\$('update.txt' -creplace 'txt','msu')\\\"",
+    ),
+    "replace assignment subexpression": ps(
+      "$b=\\\"C:\\app\\$('update.txt' -replace 'txt','msu')\\\"; ri $b",
+    ),
+    "replace exec-form suffix":
+      'RUN ["powershell","-Command","ri \\"C:\\\\app\\\\$(\'update.txt\' -replace \'txt\',\'msu\')\\""]\n',
+    "replace concat paren": ps(
+      "ri ('C:\\app\\update.txt' -replace 'txt','msu')",
+    ),
+    "replace cd subexpression":
+      "WORKDIR C:\\\n" +
+      ps("cd \\\"$('axp' -replace 'x','p')\\\"; ri update.msu"),
+    "format direct subexpression": ps(
+      "ri \\\"C:\\app\\$('{0}' -f 'update.msu')\\\"",
+    ),
+    "format cd subexpression":
+      "WORKDIR C:\\\n" + ps("cd \\\"$('{0}' -f 'app')\\\"; ri update.msu"),
+    "format cd paren":
+      "WORKDIR C:\\\n" + ps("cd ('{0}' -f 'app'); ri update.msu"),
+    "format cd dollar-paren":
+      "WORKDIR C:\\\n" + ps("cd $('{0}' -f 'app'); ri update.msu"),
+    "format Set-Location subexpression":
+      "WORKDIR C:\\\n" +
+      ps("Set-Location \\\"$('{0}' -f 'app')\\\"; ri update.msu"),
+    "format cd assignment":
+      "WORKDIR C:\\\n" +
+      ps("$d=\\\"$('{0}' -f 'app')\\\"; cd $d; ri update.msu"),
+    "format assignment suffix": ps(
+      "$b=\\\"C:\\app\\$('{0}' -f 'update.msu')\\\"; ri $b",
+    ),
+    "format concat double paren": ps("ri (('C:\\app\\{0}' -f 'update.msu'))"),
+    "format assignment direct": ps(
+      "$b=('C:\\app\\{0}' -f 'update.msu'); ri $b",
+    ),
+    "replace assignment direct": ps(
+      "$b=('C:\\app\\update.txt' -replace 'txt','msu'); ri $b",
+    ),
+    "join assignment": ps("$b=@('C:\\app\\','update.msu') -join ''; ri $b"),
+    "dotnet Delete replace paren": ps(
+      "[IO.File]::Delete(('C:\\app\\update.txt' -replace 'txt','msu'))",
+    ),
+    "pipeline string subexpression suffix": ps(
+      "\\\"C:\\app\\$('update.msu')\\\" | ri",
+    ),
+    "pipeline string subexpression whole": ps(
+      "\\\"$('C:\\app\\update.msu')\\\" | ri",
+    ),
+    "pipeline replace subexpression": ps(
+      "\\\"C:\\app\\$('update.txt' -replace 'txt','msu')\\\" | ri",
+    ),
+    "pipeline format paren": ps("('C:\\app\\{0}' -f 'update.msu') | ri"),
+    "pipeline replace bare": ps(
+      "'C:\\app\\update.txt' -replace 'txt','msu' | ri",
+    ),
+    "replace unknown suffix blocks": ps(
+      "ri \\\"C:\\app\\$($env:Whatever -replace 'txt','msu')\\\"",
+    ),
+    "format unknown cd blocks":
+      "WORKDIR C:\\\n" +
+      ps("cd \\\"$('{0}' -f $env:Whatever)\\\"; ri update.msu"),
+    "pipeline unknown subexpression blocks": ps(
+      '\\"C:\\app\\$($env:Whatever)\\" | ri',
+    ),
+  };
+  for (const [name, line] of Object.entries(cases)) {
+    const dir = tempTree({ Dockerfile: sc + bound + line + install });
+    const r = run(["scan", dir, "--json"]);
+    assert.equal(r.code, 1, name);
+    assert.equal(JSON.parse(r.stdout).overall, "AT-RISK", name);
+  }
+  const controls = {
+    "replace elsewhere": ps(
+      "ri \\\"C:\\other\\$('x.txt' -replace 'txt','msu')\\\"",
+    ),
+    "format cd elsewhere":
+      "WORKDIR C:\\\n" + ps("cd \\\"$('{0}' -f 'other')\\\"; ri x.msu"),
+    "format double paren elsewhere": ps("ri (('C:\\other\\{0}' -f 'x.msu'))"),
+    "replace assignment elsewhere": ps(
+      "$b=\\\"C:\\other\\$('x.txt' -replace 'txt','msu')\\\"; ri $b",
+    ),
+    "pipeline string elsewhere": ps("\\\"C:\\other\\$('x.msu')\\\" | ri"),
+    "pipeline format elsewhere": ps("('C:\\other\\{0}' -f 'x.msu') | ri"),
+    "dotnet Delete replace elsewhere": ps(
+      "[IO.File]::Delete(('C:\\other\\x.txt' -replace 'txt','msu'))",
+    ),
+    "read-only replace": ps(
+      "[IO.File]::Exists(\\\"C:\\app\\$('update.txt' -replace 'txt','msu')\\\")",
+    ),
+  };
+  for (const [name, line] of Object.entries(controls)) {
+    const dir = tempTree({ Dockerfile: sc + bound + line + install });
+    const r = run(["scan", dir, "--json"]);
+    assert.equal(r.code, 0, name);
+    assert.equal(JSON.parse(r.stdout).overall, "PATCHED", name);
+  }
+});

@@ -2538,7 +2538,16 @@ function processChain(
       psLocation,
       pipelineValues:
         idx > 0 && ops[idx - 1] === "|"
-          ? pipelineLiteralValues(segments[idx - 1] ?? "", psVars)
+          ? pipelineLiteralValues(
+              segments[idx - 1] ?? "",
+              psVars,
+              state.vars,
+              psLocation.value === undefined
+                ? state.workdirUnknown
+                  ? undefined
+                  : state.workdir || undefined
+                : (psLocation.value ?? undefined),
+            )
           : undefined,
     });
   });
@@ -2726,6 +2735,102 @@ function balancedParenEnd(text: string): number {
 }
 
 /**
+ * The inner text when the whole text is one quoted literal, or
+ * null. A quoted literal followed by an operator ('update.txt'
+ * -replace 'txt','msu', '{0}' -f 'update.msu') starts and ends
+ * with a quote but is an expression, not a literal: the inner
+ * text holds further unescaped quotes, so it derives through
+ * the operator handling below, never as the raw text between
+ * the outermost quotes. Doubled quotes and backtick escapes
+ * inside the literal stay literal, as PowerShell reads them.
+ */
+function wholeQuotedInner(
+  text: string,
+): { quote: string; inner: string } | null {
+  const trimmed = text.trim();
+  const quote = trimmed[0] ?? "";
+  if (
+    (quote !== "'" && quote !== '"') ||
+    trimmed.length < 2 ||
+    trimmed[trimmed.length - 1] !== quote
+  ) {
+    return null;
+  }
+  const inner = trimmed.slice(1, -1);
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i] ?? "";
+    if (quote === '"' && (ch === "`" || ch === "\\")) {
+      i += 1;
+      continue;
+    }
+    if (ch === quote) {
+      if (inner[i + 1] === quote) {
+        i += 1;
+        continue;
+      }
+      return null;
+    }
+  }
+  return { quote, inner };
+}
+
+/** A top-level PowerShell operator occurrence in an expression. */
+interface OperatorMatch {
+  op: string;
+  index: number;
+  length: number;
+}
+
+const OPERATOR_RE =
+  /-(creplace|ireplace|replace|cmatch|imatch|match|cnotmatch|inotmatch|notmatch|clike|ilike|like|cnotlike|inotlike|notlike|ccontains|icontains|contains|cnotcontains|inotcontains|notcontains|notin|in|ceq|ieq|eq|cne|ine|ne|cgt|igt|gt|cge|ige|ge|clt|ilt|lt|cle|ile|le|join|split|f)(?=[\s'"$@([{]|$)/iy;
+
+/**
+ * Operators at the top level of an expression (outside quotes
+ * and nesting): the string-building -replace/-creplace/
+ * -ireplace, -f and -join forms, and the comparison family
+ * whose result is not a path string. A cmdlet parameter such
+ * as -Force or -Path is not an operator here.
+ */
+function topLevelOperators(text: string): OperatorMatch[] {
+  const found: OperatorMatch[] = [];
+  let quote: string | null = null;
+  let depth = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i] ?? "";
+    if (quote) {
+      if (quote === '"' && ch === "`") i += 1;
+      else if (ch === quote) {
+        if (text[i + 1] === quote) i += 1;
+        else quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "(" || ch === "{" || ch === "[") depth += 1;
+    else if (ch === ")" || ch === "}" || ch === "]") {
+      depth = Math.max(0, depth - 1);
+    } else if (ch === "-" && depth === 0) {
+      const before = text[i - 1] ?? "";
+      if (i > 0 && !/[\s'"$@)\]}A-Za-z0-9_]/.test(before)) continue;
+      OPERATOR_RE.lastIndex = i;
+      const match = OPERATOR_RE.exec(text);
+      if (match?.[1]) {
+        found.push({
+          op: match[1].toLowerCase(),
+          index: i,
+          length: match[0].length,
+        });
+        i += match[0].length - 1;
+      }
+    }
+  }
+  return found;
+}
+
+/**
  * Expand a double-quoted string the way PowerShell builds it:
  * $env:VAR, %VAR%, a known string variable, $PWD, and a
  * $(...) subexpression, which executes, so a builder inside
@@ -2829,12 +2934,18 @@ function literalCallArg(
   workdir?: string,
 ): string | null {
   const trimmed = arg.trim().replace(/;$/, "");
-  const quoted = trimmed.match(/^(['"])([\s\S]*)\1$/);
+  const quoted = wholeQuotedInner(trimmed);
   if (quoted) {
-    const inner = quoted[2] ?? "";
-    if (quoted[1] !== '"') return inner;
-    return expandDoubleQuoted(inner, psVars, envVars, workdir);
+    if (quoted.quote !== '"') return quoted.inner;
+    return expandDoubleQuoted(quoted.inner, psVars, envVars, workdir);
   }
+  // An operator-built string ('update.txt' -replace
+  // 'txt','msu', '{0}' -f 'app', @('a','b') -join '') names
+  // the value the operator returns, in argument position
+  // exactly as in a subexpression or an assignment; one that
+  // cannot be derived names no proven path.
+  const operatorValue = deriveOperatorExpr(trimmed, psVars, envVars, workdir);
+  if (operatorValue !== undefined) return operatorValue;
   // A [string] cast and a .ToString() suffix name the string
   // form of the value they wrap, for every builder, prefix
   // variable and bound argument alike: ([string]$a +
@@ -3281,6 +3392,133 @@ function deriveBuilderExpression(
 }
 
 /**
+ * A string built by a PowerShell operator expression, in every
+ * position the equivalent literal can sit: -replace/-creplace/
+ * -ireplace over a plain pattern ('update.txt' -replace
+ * 'txt','msu'), the -f format operator ('C:\app\{0}' -f
+ * 'update.msu', '{0}' -f 'app') and -join over literal items
+ * (@('C:\app\','update.msu') -join ''), including the unary
+ * -join form. Undefined when the expression carries no
+ * top-level operator; null when it carries one whose value
+ * cannot be derived (an unknown operand, a regex pattern, a
+ * format spec, a comparison result, mixed operators), so the
+ * caller blocks a safe verdict instead of guessing the path.
+ * A chained operator of one family associates to the left,
+ * exactly as PowerShell evaluates it.
+ */
+function deriveOperatorExpr(
+  expr: string,
+  psVars?: Map<string, PsVar>,
+  envVars?: Map<string, StageVar>,
+  workdir?: string,
+): string | null | undefined {
+  const trimmed = expr.trim().replace(/;$/, "");
+  const derivePart = (part: string): string | null =>
+    strictLiteralExpr(part, psVars, envVars, workdir) ??
+    deriveBuilderExpression(part, psVars, envVars, workdir);
+  const unaryJoin = trimmed.match(/^-join\s+([\s\S]+)$/i);
+  if (unaryJoin?.[1]) {
+    const items =
+      literalItems(unaryJoin[1], psVars ?? new Map(), envVars, workdir) ??
+      (() => {
+        const single = derivePart(unaryJoin[1] ?? "");
+        return single === null ? null : [single];
+      })();
+    return items === null ? null : items.join("");
+  }
+  const operators = topLevelOperators(trimmed);
+  if (operators.length === 0) return undefined;
+  const family = (op: string): string =>
+    op.endsWith("replace") ? "replace" : op;
+  const families = new Set(operators.map((entry) => family(entry.op)));
+  if (
+    families.size !== 1 ||
+    !["replace", "f", "join"].includes(family(operators[0]?.op ?? ""))
+  ) {
+    return null;
+  }
+  const operator = operators[operators.length - 1];
+  if (!operator) return null;
+  const lhs = trimmed.slice(0, operator.index).trim();
+  const rhs = trimmed.slice(operator.index + operator.length).trim();
+  if (lhs === "" || rhs === "") return null;
+  if (family(operator.op) === "replace") {
+    const value = derivePart(lhs);
+    const parts = splitTopLevel(rhs, ",");
+    if (value === null || parts.length < 1 || parts.length > 2) return null;
+    const pattern = derivePart(parts[0] ?? "");
+    const replacement = parts.length === 2 ? derivePart(parts[1] ?? "") : "";
+    if (pattern === null || pattern === "" || replacement === null) {
+      return null;
+    }
+    // The pattern is a .NET regex and the replacement carries
+    // $ substitutions: only a plain pattern with a plain
+    // replacement derives exactly; anything richer blocks a
+    // safe verdict rather than approximating the regex.
+    if (/[\\.^$|?*+()[\]{}]/.test(pattern) || replacement.includes("$")) {
+      return null;
+    }
+    if (operator.op === "creplace") {
+      return value.split(pattern).join(replacement);
+    }
+    const escaped = pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return value.replace(new RegExp(escaped, "gi"), replacement);
+  }
+  if (operator.op === "f") {
+    const format = derivePart(lhs);
+    if (format === null) return null;
+    const arrayItems = literalItems(rhs, psVars ?? new Map(), envVars, workdir);
+    const items =
+      arrayItems ?? splitTopLevel(rhs, ",").map((part) => derivePart(part));
+    if (items.some((item) => item === null)) return null;
+    let ok = true;
+    const value = format
+      .replace(/\{\{/g, "\ue010")
+      .replace(/\}\}/g, "\ue011")
+      .replace(
+        /\{(\d+)(?:,(-?\d+))?(?::([^}]*))?\}/g,
+        (_whole, n: string, align: string | undefined, spec: string) => {
+          const item = items[Number(n)];
+          if (item === undefined || item === null || spec !== undefined) {
+            ok = false;
+            return "";
+          }
+          if (align === undefined) return item;
+          const width = Number(align);
+          return width >= 0 ? item.padStart(width) : item.padEnd(-width);
+        },
+      )
+      .replace(/\ue010/g, "{")
+      .replace(/\ue011/g, "}");
+    if (!ok || /[{}]/.test(value.replace(/\ue010|\ue011/g, ""))) {
+      // A stray brace is a format error in PowerShell, not a
+      // path; it derives nothing.
+      if (/[{}]/.test(format.replace(/\{\{|\}\}|\{\d+(?:,-?\d+)?\}/g, ""))) {
+        return null;
+      }
+    }
+    return ok ? value : null;
+  }
+  // -join: literal items joined by a literal separator.
+  const separator = derivePart(rhs);
+  if (separator === null) return null;
+  const lhsParen = lhs.match(/^\(([\s\S]*)\)$/);
+  const items =
+    literalItems(lhs, psVars ?? new Map(), envVars, workdir) ??
+    (lhsParen
+      ? literalItems(lhsParen[1] ?? "", psVars ?? new Map(), envVars, workdir)
+      : null) ??
+    (() => {
+      const known = lhs.match(/^\$([A-Za-z_][A-Za-z0-9_]*)$/)?.[1];
+      const held = known ? psVars?.get(known.toLowerCase()) : undefined;
+      if (held?.kind === "array") return [...held.items];
+      const single = derivePart(lhs);
+      return single === null ? null : [single];
+    })();
+  return items === null ? null : items.join(separator);
+}
+
+/**
  * An expression derivable as one literal string in expression
  * position: a quoted literal, a known string variable, an $env:
  * reference, a concatenation of derivable parts (a prefix held in
@@ -3297,9 +3535,14 @@ function strictLiteralExpr(
 ): string | null {
   const trimmed = expr.trim().replace(/;$/, "");
   if (trimmed === "") return null;
-  if (/^(['"])[\s\S]*\1$/.test(trimmed)) {
+  if (wholeQuotedInner(trimmed)) {
     return literalCallArg(trimmed, psVars, envVars, workdir);
   }
+  // An operator-built string derives before concatenation
+  // splits it: 'txt' + 'x' -replace 'txt','msu' replaces in
+  // the joined string, exactly as PowerShell evaluates it.
+  const operatorValue = deriveOperatorExpr(trimmed, psVars, envVars, workdir);
+  if (operatorValue !== undefined) return operatorValue;
   // A [string] cast, a $(...) subexpression and a .ToString()
   // suffix name the string form of the value they wrap, for
   // every builder, prefix variable and bound argument alike.
@@ -3929,11 +4172,19 @@ function bracedBlocks(
   return blocks;
 }
 
-/** A whole-text quoted or bare literal string, or null. */
+/**
+ * A whole-text quoted or bare literal string, or null. A
+ * double-quoted string carrying a $ reference or subexpression
+ * is not a literal here: its value derives through
+ * expandDoubleQuoted, never as the raw inner text.
+ */
 function literalString(text: string): string | null {
   const trimmed = text.trim();
-  const quoted = trimmed.match(/^(['"])([\s\S]*)\1$/);
-  if (quoted) return quoted[2] ?? "";
+  const quoted = wholeQuotedInner(trimmed);
+  if (quoted) {
+    if (quoted.quote === '"' && quoted.inner.includes("$")) return null;
+    return quoted.inner;
+  }
   if (/^[^\s$@{}()[\];|&]+$/.test(trimmed)) return trimmed;
   return null;
 }
@@ -4329,15 +4580,27 @@ function expandSplats(
 
 /**
  * Literal values a pipeline segment feeds to the next segment: a
- * quoted path, an array/comma literal, an echo of a literal, a
- * Get-Item/Get-ChildItem path, or a known variable. Anything else
- * is null: the piped input cannot be derived.
+ * quoted path, a double-quoted string with a subexpression
+ * ("C:\app\$('update.msu')", "$('C:\app\update.msu')"), an
+ * operator-built string ('update.txt' -replace 'txt','msu',
+ * '{0}' -f 'app'), an array/comma literal, an echo of a literal,
+ * a Get-Item/Get-ChildItem path, or a known variable, each
+ * deriving exactly like the same expression in argument
+ * position. Anything else is null: the piped input cannot be
+ * derived and blocks a safe verdict downstream.
  */
 function pipelineLiteralValues(
   segmentRaw: string,
   psVars: Map<string, PsVar>,
+  envVars?: Map<string, StageVar>,
+  workdir?: string,
 ): string[] | null {
-  let segment = normalizeStringConcat(segmentRaw.trim());
+  let segment = normalizeStringConcat(
+    segmentRaw.trim(),
+    envVars,
+    psVars,
+    workdir,
+  );
   const assignment = segment.match(
     /^\s*\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([\s\S]*)$/,
   );
@@ -4354,15 +4617,22 @@ function pipelineLiteralValues(
     if (known?.kind === "string") return [known.value];
     return null;
   }
-  const items = literalItems(segment, psVars);
+  if (topLevelOperators(segment).length > 0 || /^-join\s/i.test(segment)) {
+    const derived = strictLiteralExpr(segment, psVars, envVars, workdir);
+    return derived === null ? null : [derived];
+  }
+  const items = literalItems(segment, psVars, envVars, workdir);
   if (items !== null && /^['"@]/.test(segment)) return items;
+  if (/^['"@]/.test(segment)) return null;
   const echo = segment.match(
     /^\s*(?:echo|write-output|write-host|printf)\b\s*([\s\S]*)$/i,
   );
   if (echo?.[1] !== undefined) {
     const arg = echo[1].split(/\s>>?\s/)[0]?.trim() ?? "";
-    const literal = literalString(arg);
+    const literal =
+      literalCallArg(arg, psVars, envVars, workdir) ?? literalString(arg);
     if (literal !== null) return [literal];
+    if (/[$()]/.test(arg) || topLevelOperators(arg).length > 0) return null;
     const tokens = tokenize(arg);
     return tokens.length > 0 ? [tokens.join(" ")] : null;
   }
@@ -4384,7 +4654,14 @@ function pipelineLiteralValues(
     }
     return null;
   }
-  return null;
+  // A parenthesized, subexpression, concatenation or builder
+  // pipeline source (('C:\app\update.msu'),
+  // $('C:\app\update.msu'), (Resolve-Path 'C:\app\update.msu'))
+  // derives like the same expression in argument position.
+  const derived =
+    strictLiteralExpr(segment, psVars, envVars, workdir) ??
+    deriveBuilderExpression(segment, psVars, envVars, workdir);
+  return derived === null ? null : [derived];
 }
 
 /**
@@ -6061,6 +6338,18 @@ function foldBuilderExpressions(
     ) {
       return deriveBuilderExpression(trimmed, psVars, state.vars, workdir);
     }
+    // An operator-built string ('update.txt' -replace
+    // 'txt','msu', '{0}' -f 'app') folds to the value the
+    // operator returns, like a builder; one that cannot be
+    // derived is opaque and blocks a safe verdict in a segment
+    // touching the patch state.
+    const operatorValue = deriveOperatorExpr(
+      trimmed,
+      psVars,
+      state.vars,
+      workdir,
+    );
+    if (operatorValue !== undefined) return operatorValue;
     if (trimmed.startsWith("(")) {
       // A parenthesized builder with a member chain, one
       // level in: ((Get-Variable a).Value.ToString()),
@@ -6213,6 +6502,16 @@ function foldBuilderExpressions(
           if (value === null) {
             opaque = true;
             out += whole;
+          } else if (
+            group.member === null &&
+            /[A-Za-z0-9_\]]$/.test(segment.slice(0, i).trimEnd())
+          ) {
+            // A method-call argument keeps its call parentheses:
+            // [IO.File]::Delete(('...' -replace 'txt','msu'))
+            // folds to Delete('...'), never Delete'...'. A
+            // cmdlet argument ri ('...') keeps them too and
+            // unwraps in the concatenation normalization after.
+            out += "(" + quoteLiteral(value) + ")";
           } else {
             out += quoteLiteral(value);
           }
