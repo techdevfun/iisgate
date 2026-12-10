@@ -82,17 +82,28 @@ echo mentioning a KB, a wrong KB number, a known KB for the wrong
 combination, and a KB installed only in an earlier build stage never
 count. Installing a KB and then uninstalling it in the same stage
 (including a final stage that inherits a patched stage and then
-removes the KB) ships unpatched and is AT-RISK. A downloaded or copied
-package file only counts while it is still bound to that KB: if a
-later COPY or download overwrites the file, the binding is gone. A
-pending reboot after the KB is AT-RISK, because the fix is not live
-yet. Evidence that contradicts itself or carries malformed fields (for
-example the right KB listed next to a System.Web build below the fixed
-build, a non-boolean `pendingReboot`, a string `frameworkReleaseDword`
-or `appPools`, or an `installedKBs` entry that is not a bare KB id) is
-AT-RISK, never PATCHED. Every evidence finding surfaces its
-`collectedAt`; a `collectedAt` that does not parse, predates the
-2026-12-08 patch release, or sits in the future also blocks PATCHED.
+removes the KB) ships unpatched and is AT-RISK. The same applies to
+the fix baked into a fixed base-image tag: uninstalling the exact KB
+of that tag combination in the shipped stage (directly or through an
+inherited stage alias) is AT-RISK, while removing a different KB
+does not negate it and reinstalling the exact KB restores PATCHED. A
+downloaded or copied package file only counts while it is still bound
+to that KB: if a later COPY or download overwrites the file, the
+binding is gone, and a directory COPY or ADD deletes every binding
+under its destination directory. An error-masked install (for example
+`wusa ... || exit 0`) or a conditional install (for example gated on
+`if exist`) is not positive evidence, because the build can succeed
+without the KB landing. A pending reboot after the KB is AT-RISK,
+because the fix is not live yet. Evidence that contradicts itself or
+carries malformed fields (for example the right KB listed next to a
+System.Web build below the fixed build, a non-boolean
+`pendingReboot`, a string `frameworkReleaseDword` or `appPools`, an
+`installedKBs` entry that is not a bare KB id, or an `osBuild` that
+contradicts the `osCaption`) is AT-RISK, never PATCHED. Every
+evidence finding surfaces its `collectedAt`; a `collectedAt` that is
+missing, does not parse, predates the 2026-12-08 patch release, or
+sits in the future also blocks PATCHED, as does a missing
+`pendingReboot` (the collector always emits both fields).
 
 Reachability note: exploitation requires a reachable `.aspx` compiled as
 VB.NET, including pages with no language declared, because VB is the
@@ -216,7 +227,9 @@ pre-deploy and evidence gate, not a fleet scanner replacement.
   framework installed on its host.
 - Evidence files are only as trustworthy as their collection; every
   evidence finding surfaces `collectedAt` so stale evidence is visible,
-  and a malformed, pre-patch or future `collectedAt` blocks PATCHED.
+  and a missing, malformed, pre-patch or future `collectedAt`, a
+  missing `pendingReboot`, or an `osBuild` contradicting the
+  `osCaption` blocks PATCHED.
   The `init` example is written as `example-evidence.json.example`, a
   template that scan ignores; an `EXAMPLE-HOST` file is never PATCHED.
 - The built-in KB table covers Windows Server rows verified on

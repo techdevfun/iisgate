@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   CHECKED_DATE,
@@ -85,7 +85,7 @@ function explainData(): Record<string, unknown> {
       "AT-RISK":
         "Affected or unproven state that is not called safe: C#-only pages, pending reboot, ambiguous build, no-fixed-tag image.",
       PATCHED:
-        "Positive evidence only: fixed KB for the OS+framework combo, fixed file build, fixed container tag, or a Dockerfile RUN in the final stage that net-installs the exact KB for the combo derivable from the tag. Echoes, wrong or wrong-combo KB numbers, KB installs in earlier build stages, install-then-uninstall in the shipped stage, and overwritten package files never count.",
+        "Positive evidence only: fixed KB for the OS+framework combo, fixed file build, fixed container tag, or a Dockerfile RUN in the final stage that net-installs the exact KB for the combo derivable from the tag. Echoes, wrong or wrong-combo KB numbers, KB installs in earlier build stages, install-then-uninstall in the shipped stage (including uninstalling the exact KB baked into a fixed base tag), overwritten package files (including a directory COPY/ADD over the bound file), and error-masked or conditional installs (for example followed by || exit 0) never count.",
       "NOT-AFFECTED":
         "Positive evidence of Core-only stack with no classic artifacts. A Core base image that installs classic features is AT-RISK, not NOT-AFFECTED.",
       UNKNOWN: "Insufficient evidence. Absence of evidence is never PATCHED.",
@@ -105,7 +105,7 @@ function explainData(): Record<string, unknown> {
     kbTableScope:
       "Windows Server rows verified 2026-12-10. Client rows exist in the Microsoft guide and are not reproduced here.",
     containers:
-      "dotnet/framework/aspnet tags dated 20261208 or later are fixed only for 4.8 (ltsc2016/ltsc2019) and 4.8.1 (ltsc2022/ltsc2025). 3.5/4.6.2/4.7.x and 4.8-on-ltsc2022 have no fixed tag. windows/servercore and servercore/iis do not include the fix at any date. A Dockerfile KB install is checked against the exact OS/framework combo derivable from the tag, net of any later uninstall or package overwrite in the shipped stage.",
+      "dotnet/framework/aspnet tags dated 20261208 or later are fixed only for 4.8 (ltsc2016/ltsc2019) and 4.8.1 (ltsc2022/ltsc2025). 3.5/4.6.2/4.7.x and 4.8-on-ltsc2022 have no fixed tag. windows/servercore and servercore/iis do not include the fix at any date. A Dockerfile KB install is checked against the exact OS/framework combo derivable from the tag, net of any later uninstall or package overwrite in the shipped stage; uninstalling the exact KB baked into a fixed tag makes the shipped image AT-RISK again, and an error-masked or conditional install is not positive evidence.",
     huntChecklist: HUNT_CHECKLIST,
     honestLimits: HONEST_LIMITS,
     sources: [
@@ -175,25 +175,42 @@ const EXAMPLE_EVIDENCE = {
 };
 
 function runInit(dir: string, json: boolean): number {
+  try {
+    // Create the target directory (including parents) when missing;
+    // a path that exists as a file is a clean error, not a stack trace.
+    mkdirSync(dir, { recursive: true });
+  } catch {
+    const msg = `cannot create init directory: ${dir}`;
+    if (json) console.log(JSON.stringify({ error: msg }, null, 2));
+    else console.error(msg);
+    return 2;
+  }
   const configPath = join(dir, "iisgate.config.json");
   const evidencePath = join(dir, "example-evidence.json.example");
   const written: string[] = [];
   const skipped: string[] = [];
-  if (existsSync(configPath)) skipped.push(configPath);
-  else {
-    writeFileSync(
-      configPath,
-      JSON.stringify({ ignoreDirs: [] }, null, 2) + "\n",
-    );
-    written.push(configPath);
-  }
-  if (existsSync(evidencePath)) skipped.push(evidencePath);
-  else {
-    writeFileSync(
-      evidencePath,
-      JSON.stringify(EXAMPLE_EVIDENCE, null, 2) + "\n",
-    );
-    written.push(evidencePath);
+  try {
+    if (existsSync(configPath)) skipped.push(configPath);
+    else {
+      writeFileSync(
+        configPath,
+        JSON.stringify({ ignoreDirs: [] }, null, 2) + "\n",
+      );
+      written.push(configPath);
+    }
+    if (existsSync(evidencePath)) skipped.push(evidencePath);
+    else {
+      writeFileSync(
+        evidencePath,
+        JSON.stringify(EXAMPLE_EVIDENCE, null, 2) + "\n",
+      );
+      written.push(evidencePath);
+    }
+  } catch {
+    const msg = `cannot write init files in: ${dir}`;
+    if (json) console.log(JSON.stringify({ error: msg }, null, 2));
+    else console.error(msg);
+    return 2;
   }
   const note =
     "example-evidence.json.example is a template, not evidence: scan ignores .example files and an EXAMPLE-HOST file is never judged PATCHED. Run collect-script on each Windows host, save the real JSON, then iisgate scan <folder>.";

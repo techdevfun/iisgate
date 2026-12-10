@@ -97,6 +97,17 @@ export interface DockerfileStage {
   negatedKbs: string[];
   /** KBs whose downloaded/copied package file was later overwritten. */
   overwrittenKbs: string[];
+  /**
+   * Exact KBs baked into a fixed base-image tag. The fix is part of
+   * the stage net state: uninstalling that KB in the shipped stage
+   * (or a stage it inherits from) removes it again.
+   */
+  bakedInKbs: string[];
+  /**
+   * KBs whose only install is error-masked (for example followed by
+   * `|| exit 0`) or conditional, so the install is not proven.
+   */
+  unprovenKbs: string[];
 }
 
 interface StageState {
@@ -126,9 +137,18 @@ function logicalLines(content: string): Array<{ text: string; line: number }> {
   return out;
 }
 
-/** Split a RUN body into commands on &&, ||, ; and | outside quotes. */
-function splitCommands(body: string): string[] {
+/**
+ * Split a RUN body into commands on &&, ||, ;, | and a bare cmd &
+ * outside quotes, keeping the operator between each pair. The
+ * operators matter: an install whose failure is masked by a later
+ * `|| exit 0`, `; echo` or pipe does not prove the KB landed.
+ */
+function splitCommandsWithOps(body: string): {
+  segments: string[];
+  ops: string[];
+} {
   const parts: string[] = [];
+  const ops: string[] = [];
   let current = "";
   let quote: string | null = null;
   for (let i = 0; i < body.length; i++) {
@@ -146,19 +166,40 @@ function splitCommands(body: string): string[] {
     const two = body.slice(i, i + 2);
     if (two === "&&" || two === "||") {
       parts.push(current);
+      ops.push(two);
       current = "";
       i += 1;
       continue;
     }
     if (ch === ";" || ch === "|") {
       parts.push(current);
+      ops.push(ch);
+      current = "";
+      continue;
+    }
+    if (
+      ch === "&" &&
+      body[i - 1] !== ">" &&
+      body[i - 1] !== "<" &&
+      body[i + 1] !== ">"
+    ) {
+      parts.push(current);
+      ops.push("&");
       current = "";
       continue;
     }
     current += ch;
   }
   parts.push(current);
-  return parts.map((p) => p.trim()).filter((p) => p !== "");
+  const segments: string[] = [];
+  const keptOps: string[] = [];
+  parts.forEach((part, idx) => {
+    const trimmed = part.trim();
+    if (trimmed === "") return;
+    if (segments.length > 0) keptOps.push(ops[idx - 1] ?? ";");
+    segments.push(trimmed);
+  });
+  return { segments, ops: keptOps };
 }
 
 function stripQuotes(token: string): string {
@@ -261,6 +302,27 @@ function lookupBinding(state: StageState, fileRaw: string): string | undefined {
   return state.fileKbs.get(normalizePath(fileRaw, state.workdir));
 }
 
+/**
+ * Delete every package binding at or under a destination directory.
+ * A directory COPY/ADD (or archive extract, recursive copy, directory
+ * delete) can overwrite any file below its destination, so no
+ * binding under it stays proven.
+ */
+function clearBindingsUnder(state: StageState, destRaw: string): void {
+  const dest = normalizePath(destRaw, state.workdir);
+  for (const [key, bound] of [...state.fileKbs]) {
+    if (
+      dest === "" ||
+      dest === "/" ||
+      key === dest ||
+      key.startsWith(dest + "/")
+    ) {
+      recordOverwritten(state, bound);
+      state.fileKbs.delete(key);
+    }
+  }
+}
+
 function kbInText(text: string): string | null {
   const m = text.match(/\bKB(\d{7})\b/i);
   return m?.[1] ? "KB" + m[1] : null;
@@ -271,18 +333,24 @@ function addInstall(state: StageState, kb: string): void {
     ? state.stage.kbInstalls
     : state.stage.unrecognizedKbs;
   if (!list.includes(kb)) list.push(kb);
-  // A reinstall after an uninstall is net-installed again.
+  // A reinstall after an uninstall is net-installed again, and an
+  // unconditional install supersedes an earlier masked/conditional one.
   state.stage.negatedKbs = state.stage.negatedKbs.filter((k) => k !== kb);
+  state.stage.unprovenKbs = state.stage.unprovenKbs.filter((k) => k !== kb);
 }
 
 function removeInstall(state: StageState, kb: string): void {
   const wasInstalled =
     state.stage.kbInstalls.includes(kb) ||
-    state.stage.unrecognizedKbs.includes(kb);
+    state.stage.unrecognizedKbs.includes(kb) ||
+    state.stage.bakedInKbs.includes(kb);
   state.stage.kbInstalls = state.stage.kbInstalls.filter((k) => k !== kb);
   state.stage.unrecognizedKbs = state.stage.unrecognizedKbs.filter(
     (k) => k !== kb,
   );
+  // Uninstalling the exact KB of a fixed base tag removes the
+  // baked-in fix: the shipped stage is unpatched again.
+  state.stage.bakedInKbs = state.stage.bakedInKbs.filter((k) => k !== kb);
   if (wasInstalled && KNOWN_CVE_KBS.has(kb)) {
     if (!state.stage.negatedKbs.includes(kb)) {
       state.stage.negatedKbs.push(kb);
@@ -301,7 +369,11 @@ function packageFilesIn(text: string): string[] {
  * the segment was fully handled as a write. Overwriting a bound file
  * with content that carries no KB deletes its binding.
  */
-function processFileWrite(state: StageState, segment: string): boolean {
+function processFileWrite(
+  state: StageState,
+  segment: string,
+  writeUnproven = false,
+): boolean {
   const lower = segment.toLowerCase();
 
   // Redirection writes the target file, whatever the producer was.
@@ -333,11 +405,22 @@ function processFileWrite(state: StageState, segment: string): boolean {
     if (!target && redirect?.[1]) target = redirect[1];
     if (target) {
       // The KB must come from the source (URL/path), not the target name.
+      // A conditional or error-masked download may never have run, so
+      // it cannot bind the file it would have written.
       const sourcePart = segment.replace(target, "");
-      setBinding(state, target, kbInText(sourcePart));
+      setBinding(state, target, writeUnproven ? null : kbInText(sourcePart));
       return true;
     }
     return false;
+  }
+
+  // Archive extraction overwrites whatever sits under the destination.
+  if (/\b(expand-archive|unzip|tar)\b/i.test(segment)) {
+    const destFlag = segment.match(
+      /(?:-destinationpath|-destination|-d|-C)\s+["']?([^\s"';]+)/i,
+    );
+    clearBindingsUnder(state, destFlag?.[1] ?? state.workdir);
+    return true;
   }
 
   const copyVerb = segment.match(
@@ -353,9 +436,31 @@ function processFileWrite(state: StageState, segment: string): boolean {
     const src = positional[0];
     const dest = destFlag?.[1] ?? positional[1];
     if (src && dest) {
+      const verbName = (copyVerb[1] ?? "").toLowerCase();
+      const srcIsDir =
+        verbName === "xcopy" ||
+        verbName === "robocopy" ||
+        /-recurse\b/i.test(segment) ||
+        /[\\/]$/.test(src) ||
+        src === "." ||
+        src === "./" ||
+        src === ".." ||
+        src === "../" ||
+        (!baseName(src).includes(".") && !/\.(msu|cab)$/i.test(dest));
+      if (srcIsDir) {
+        // A directory copy can overwrite any bound file under the
+        // destination; its contents are unproven, so no new binding.
+        clearBindingsUnder(state, dest);
+        if (/move|rename|^mv$/.test(verbName)) {
+          clearBindingsUnder(state, src);
+        }
+        return true;
+      }
       const isDirDest = /[\\/]$/.test(dest);
       const target = isDirDest ? dest + baseName(src) : dest;
-      const kb = kbInText(src) ?? lookupBinding(state, src) ?? null;
+      const kb = writeUnproven
+        ? null
+        : (kbInText(src) ?? lookupBinding(state, src) ?? null);
       setBinding(state, target, kb);
       if (/move|rename|^mv$/i.test(copyVerb[1] ?? "")) {
         setBinding(state, src, null);
@@ -377,7 +482,16 @@ function processFileWrite(state: StageState, segment: string): boolean {
     const positional = tokenize(segment)
       .slice(1)
       .filter((t) => !t.startsWith("-") && !/^\/[a-z]+$/i.test(t));
-    for (const target of positional) setBinding(state, target, null);
+    for (const target of positional) {
+      if (/[*?]/.test(target)) {
+        // A wildcard delete clears the directory it ranges over.
+        const dirPart = target.replace(/[\\/][^\\/]*[*?][^\\/]*$/, "");
+        clearBindingsUnder(state, dirPart === target ? "" : dirPart);
+      } else {
+        // Deleting a directory deletes every binding under it too.
+        clearBindingsUnder(state, target);
+      }
+    }
     return positional.length > 0;
   }
 
@@ -404,6 +518,63 @@ function processFileWrite(state: StageState, segment: string): boolean {
   return false;
 }
 
+interface SegmentContext {
+  /** Install failure would not fail the RUN, or install is conditional. */
+  installUnproven: boolean;
+  /** A file write here may never have run (conditional / `||` fallback). */
+  writeUnproven: boolean;
+}
+
+const PROVEN: SegmentContext = {
+  installUnproven: false,
+  writeUnproven: false,
+};
+
+/**
+ * Process a command chain in order, tracking whether each segment's
+ * failure is masked by what follows it. `wusa ... || exit 0`,
+ * `wusa ... || true`, `wusa ... ; echo done` and a pipe all let the
+ * build succeed whether or not the KB landed, so such an install is
+ * unproven. An install gated on a preceding test (`Test-Path ... &&
+ * wusa ...`) is conditional and likewise unproven.
+ */
+function processChain(
+  state: StageState,
+  body: string,
+  inherited: SegmentContext,
+): void {
+  const { segments, ops } = splitCommandsWithOps(body);
+  segments.forEach((segment, idx) => {
+    let orFallback = false;
+    let separatorMask = false;
+    for (let j = idx; j < ops.length; j++) {
+      const op = ops[j] ?? "";
+      if (op === "||") {
+        const fallback = segments[j + 1] ?? "";
+        // `|| exit 1` / `|| throw` still fails the build: not a mask.
+        if (!/^\s*(exit(\s+\/b)?\s+[1-9]|throw\b|false\b)/i.test(fallback)) {
+          orFallback = true;
+        }
+      } else if (op === ";" || op === "&" || op === "|") {
+        separatorMask = true;
+      }
+    }
+    const prev = segments[idx - 1] ?? "";
+    const conditionalGate =
+      idx > 0 &&
+      ops[idx - 1] === "&&" &&
+      /^\s*(if\b|test\b|\[\s|test-path\b|where(\.exe)?\b)/i.test(prev);
+    processSegment(state, segment, {
+      installUnproven:
+        inherited.installUnproven ||
+        orFallback ||
+        separatorMask ||
+        conditionalGate,
+      writeUnproven: inherited.writeUnproven || orFallback || conditionalGate,
+    });
+  });
+}
+
 /**
  * Process one command segment against the stage net state, in order:
  * file writes update bindings, an uninstall negates an earlier install
@@ -411,7 +582,11 @@ function processFileWrite(state: StageState, segment: string): boolean {
  * and only a net install verb bound to a KB or a still-bound package
  * file counts. Echo narration never installs and never negates.
  */
-function processSegment(state: StageState, segmentRaw: string): void {
+function processSegment(
+  state: StageState,
+  segmentRaw: string,
+  ctx: SegmentContext = PROVEN,
+): void {
   let segment = segmentRaw.trim();
   if (segment === "") return;
 
@@ -424,8 +599,19 @@ function processSegment(state: StageState, segmentRaw: string): void {
   if (inner !== undefined) {
     const quoted = inner.match(/^"([\s\S]*)"$/) ?? inner.match(/^'([\s\S]*)'$/);
     const body = quoted?.[1] ?? inner;
-    for (const part of splitCommands(body)) processSegment(state, part);
+    processChain(state, body, ctx);
     return;
+  }
+
+  // A conditional or error-swallowing segment (`if exist ... wusa`,
+  // `if (Test-Path ...) { wusa }`, try/catch, SilentlyContinue) does
+  // not prove its install ran or succeeded.
+  if (
+    /^\s*(if|try)\b/i.test(segment) ||
+    /\bcatch\b/i.test(segment) ||
+    /-erroraction\s+silentlycontinue/i.test(segment)
+  ) {
+    ctx = { installUnproven: true, writeUnproven: true };
   }
 
   if (CLASSIC_TOKEN.test(segment)) state.stage.installsClassic = true;
@@ -435,7 +621,7 @@ function processSegment(state: StageState, segmentRaw: string): void {
   if (echoAt >= 0) {
     const beforeEcho = segment.slice(0, echoAt).trim();
     if (beforeEcho === "") {
-      processFileWrite(state, segment);
+      processFileWrite(state, segment, ctx.writeUnproven);
       return;
     }
     segment = beforeEcho;
@@ -443,7 +629,7 @@ function processSegment(state: StageState, segmentRaw: string): void {
   const commentAt = segment.search(/\s#/);
   if (commentAt >= 0) segment = segment.slice(0, commentAt);
 
-  if (processFileWrite(state, segment)) return;
+  if (processFileWrite(state, segment, ctx.writeUnproven)) return;
 
   if (UNINSTALL_TOKEN.test(segment)) {
     const explicit = [...segment.matchAll(/\bKB(\d{7})\b/gi)].map(
@@ -459,10 +645,12 @@ function processSegment(state: StageState, segmentRaw: string): void {
       for (const kb of targets) removeInstall(state, kb);
     } else {
       // Unidentifiable uninstall target: it may remove the very KB
-      // that was installed, so no install in this stage stays proven.
+      // that was installed or baked into the fixed base tag, so no
+      // install in this stage stays proven.
       for (const kb of [
         ...state.stage.kbInstalls,
         ...state.stage.unrecognizedKbs,
+        ...state.stage.bakedInKbs,
       ]) {
         removeInstall(state, kb);
       }
@@ -491,10 +679,25 @@ function processSegment(state: StageState, segmentRaw: string): void {
     const kb = lookupBinding(state, file);
     if (kb) kbs.push(kb);
   }
-  for (const kb of [...new Set(kbs)]) addInstall(state, kb);
+  for (const kb of [...new Set(kbs)]) {
+    if (ctx.installUnproven) {
+      // Error-masked or conditional install: the build can succeed
+      // without the KB landing, so it is not positive evidence and
+      // does not clear an earlier uninstall negation.
+      if (!state.stage.unprovenKbs.includes(kb)) {
+        state.stage.unprovenKbs.push(kb);
+      }
+    } else {
+      addInstall(state, kb);
+    }
+  }
 }
 
-function processCopy(state: StageState, body: string): void {
+function processCopy(
+  state: StageState,
+  body: string,
+  instruction = "COPY",
+): void {
   let tokens: string[];
   const trimmed = body.trim();
   if (trimmed.startsWith("[")) {
@@ -519,20 +722,40 @@ function processCopy(state: StageState, body: string): void {
   const dest = args[args.length - 1] ?? "";
   const sources = args.slice(0, -1);
   for (const src of sources) {
-    if (src === "." || src === "./" || src === "/") {
-      // Copying a whole tree can overwrite any bound package file.
-      for (const [key, bound] of [...state.fileKbs]) {
-        recordOverwritten(state, bound);
-        state.fileKbs.delete(key);
-      }
+    const srcIsDir =
+      src === "." ||
+      src === "./" ||
+      src === ".." ||
+      src === "../" ||
+      src === "/" ||
+      /[\\/]$/.test(src) ||
+      /[*?][\\/]?$/.test(src) ||
+      // ADD extracts a local tar/zip archive into the destination.
+      (instruction === "ADD" &&
+        /\.(tar|tgz|tar\.gz|tar\.bz2|tar\.xz|zip)$/i.test(src)) ||
+      // An extensionless source into a non-package destination may
+      // be a directory; treat it as one, conservatively.
+      (!baseName(src).includes(".") && !/\.(msu|cab)$/i.test(dest));
+    if (srcIsDir) {
+      // Copying a directory (or a whole tree, or an archive) can
+      // overwrite any bound package file under the destination
+      // directory, and its contents are unproven: every binding
+      // under the destination is gone, no new binding is created.
+      clearBindingsUnder(state, dest);
+      continue;
+    }
+    if (/[*?]/.test(src)) {
+      // A wildcard file copy can land on any bound file under the
+      // destination directory.
+      clearBindingsUnder(state, dest);
       continue;
     }
     const isDirDest = /[\\/]$/.test(dest) || sources.length > 1;
     const target = isDirDest
       ? dest.replace(/[\\/]?$/, "/") + baseName(src)
       : dest;
-    if (fromStage || /[*?]/.test(src)) {
-      // Content from another stage or a wildcard is unproven here.
+    if (fromStage) {
+      // Content from another stage is unproven here.
       setBinding(state, target, null);
     } else {
       setBinding(state, target, kbInText(src));
@@ -566,6 +789,8 @@ export function dockerfileStages(content: string): DockerfileStage[] {
         installsClassic: false,
         negatedKbs: [],
         overwrittenKbs: [],
+        bakedInKbs: fixedTagKbs(from[1]),
+        unprovenKbs: [],
       };
       state = { stage, fileKbs: new Map(), workdir: "" };
       const parent = [...states]
@@ -578,6 +803,10 @@ export function dockerfileStages(content: string): DockerfileStage[] {
         stage.installsClassic = parent.stage.installsClassic;
         stage.negatedKbs = [...parent.stage.negatedKbs];
         stage.overwrittenKbs = [...parent.stage.overwrittenKbs];
+        // Inherit the parent net state as-is: a baked-in fix the
+        // parent already uninstalled does not come back.
+        stage.bakedInKbs = [...parent.stage.bakedInKbs];
+        stage.unprovenKbs = [...parent.stage.unprovenKbs];
         state.fileKbs = new Map(parent.fileKbs);
         state.workdir = parent.workdir;
       }
@@ -590,10 +819,10 @@ export function dockerfileStages(content: string): DockerfileStage[] {
       state.workdir = normalizePath(workdir[1], state.workdir);
       continue;
     }
-    const copy = text.match(/^(?:COPY|ADD)\s+(.*)$/i);
-    if (copy?.[1]) {
+    const copy = text.match(/^(COPY|ADD)\s+(.*)$/i);
+    if (copy?.[2]) {
       if (CLASSIC_TOKEN.test(text)) state.stage.installsClassic = true;
-      processCopy(state, copy[1]);
+      processCopy(state, copy[2], (copy[1] ?? "COPY").toUpperCase());
       continue;
     }
     const run = text.match(/^RUN\s+(.*)$/i);
@@ -611,9 +840,7 @@ export function dockerfileStages(content: string): DockerfileStage[] {
         // Keep the raw body; verb matching still applies.
       }
     }
-    for (const segment of splitCommands(body)) {
-      processSegment(state, segment);
-    }
+    processChain(state, body, PROVEN);
   }
   return states.map((s) => s.stage);
 }
@@ -638,6 +865,8 @@ export interface JudgeImageOptions {
   installsClassic?: boolean;
   negatedKbs?: string[];
   overwrittenKbs?: string[];
+  bakedInKbs?: string[];
+  unprovenKbs?: string[];
 }
 
 /** Exact KBs for the OS/framework combo derivable from an image tag. */
@@ -683,6 +912,28 @@ function isValidFixedTagDate(date: string): boolean {
   return date <= today;
 }
 
+/**
+ * Exact KBs baked into a fixed framework/aspnet base tag, or [] when
+ * the tag is not a proven fixed tag. Fixed tags exist only for 4.8
+ * on ltsc2016/ltsc2019 and 4.8.1 on ltsc2022/ltsc2025, dated
+ * 20261208 or later (a real, current calendar date).
+ */
+function fixedTagKbs(image: string): string[] {
+  const lower = image.toLowerCase();
+  if (!lower.startsWith("mcr.microsoft.com/dotnet/framework/aspnet")) {
+    return [];
+  }
+  const tag = lower.split(":")[1] ?? "";
+  const version = tag.match(/^([0-9]+\.[0-9]+(?:\.[0-9]+)?)/)?.[1] ?? "";
+  const ltsc = tag.match(/ltsc(\d{4})/)?.[1] ?? "";
+  const date = tag.match(/(\d{8})/)?.[1] ?? "";
+  const fixedCombo =
+    (version === "4.8" && (ltsc === "2016" || ltsc === "2019")) ||
+    (version === "4.8.1" && (ltsc === "2022" || ltsc === "2025"));
+  if (!fixedCombo || !isValidFixedTagDate(date)) return [];
+  return comboKbs(lower).exactKbs ?? [];
+}
+
 export function judgeImage(
   image: string,
   kbInstalls: string[],
@@ -723,7 +974,7 @@ export function judgeImage(
   );
   const negatedNote =
     negated.length > 0
-      ? `${negated.join(", ")} was installed and then uninstalled in the final stage, so the shipped image is not patched by it. `
+      ? `${negated.join(", ")} was uninstalled in the final stage, so the shipped image is not patched by it. `
       : "";
   const overwritten = (options.overwrittenKbs ?? []).filter(
     (kb) => !matchingKbs.includes(kb),
@@ -732,7 +983,15 @@ export function judgeImage(
     overwritten.length > 0
       ? `The package file carrying ${overwritten.join(", ")} was overwritten before install, so that install proves nothing. `
       : "";
-  const notes = mismatchNote + unknownNote + negatedNote + overwrittenNote;
+  const unproven = (options.unprovenKbs ?? []).filter(
+    (kb) => !matchingKbs.includes(kb),
+  );
+  const unprovenNote =
+    unproven.length > 0
+      ? `The ${unproven.join(", ")} install is error-masked or conditional (for example followed by || exit 0, or gated on a file test), so the build can succeed without it landing; it is not positive evidence. `
+      : "";
+  const notes =
+    mismatchNote + unknownNote + negatedNote + overwrittenNote + unprovenNote;
   const guide = `Take the exact KB from the Microsoft Security Update Guide (${MSRC_GUIDE}) and install it in the Dockerfile, or move to a fixed base image.`;
   const exactAction =
     exactKbs !== null && exactKbs.length > 0
@@ -790,6 +1049,30 @@ export function judgeImage(
       (version === "4.8" && ltsc === "2025") ||
       (version === "4.8.1" && (ltsc === "2016" || ltsc === "2019"));
     if (fixedCombo && isValidFixedTagDate(date)) {
+      // The baked-in fix is net state, not a tag claim: uninstalling
+      // the exact KB of this combo in the shipped stage (directly or
+      // through an inherited alias) ships unpatched again. Removing
+      // a different KB does not negate it, and a reinstall of the
+      // exact KB already returned PATCHED above via matchingKbs.
+      const bakedRemoved = negated.filter((kb) =>
+        (exactKbs ?? []).includes(kb),
+      );
+      const bakedGone =
+        options.bakedInKbs !== undefined &&
+        !(exactKbs ?? []).some((kb) => (options.bakedInKbs ?? []).includes(kb));
+      if (bakedRemoved.length > 0 || bakedGone) {
+        const removedKb =
+          bakedRemoved.length > 0
+            ? bakedRemoved.join(", ")
+            : (exactKbs ?? []).join(" or ");
+        return {
+          verdict: "AT-RISK",
+          reason:
+            notes +
+            `Base image tag dated ${date} is a fixed tag for .NET Framework ${version} on ltsc${ltsc}, but ${removedKb} was uninstalled in the final stage, so the shipped image no longer carries the baked-in fix.`,
+          action: exactAction,
+        };
+      }
       return {
         verdict: "PATCHED",
         reason: `Base image tag dated ${date} is a fixed tag for .NET Framework ${version} on ltsc${ltsc} (fixed tags start 20261208).`,
@@ -908,15 +1191,18 @@ export function judgeEvidence(ev: HostEvidence, source: string): Finding {
   const finding = judgeEvidenceInner(ev, source);
   // Surface when the evidence was collected on every verdict, so a
   // stale or hand-edited file is visible instead of silently trusted.
-  // A collectedAt that does not parse, predates the 2026-12-08 patch
-  // release, or sits in the future cannot prove a December KB or
-  // fixed build, so it blocks PATCHED like any type confusion.
+  // A collectedAt that is missing, does not parse, predates the
+  // 2026-12-08 patch release, or sits in the future cannot prove a
+  // December KB or fixed build, so it blocks PATCHED like any type
+  // confusion. The collector always emits collectedAt and
+  // pendingReboot; a file missing either was not collected as-is,
+  // and an unknown reboot state cannot prove the fix is live.
   const downgrade = (note: string): void => {
     finding.reason += note;
     if (finding.verdict === "PATCHED") {
       finding.verdict = "AT-RISK";
       finding.action =
-        "Re-collect evidence with the collect-script output; a malformed or impossible collectedAt means the file cannot be trusted as-is.";
+        "Re-collect evidence with the collect-script output; missing or malformed collectedAt/pendingReboot means the file cannot be trusted as-is.";
     }
   };
   if (typeof ev.collectedAt === "string" && ev.collectedAt.trim() !== "") {
@@ -938,7 +1224,14 @@ export function judgeEvidence(ev: HostEvidence, source: string): Finding {
   } else if ("collectedAt" in ev && ev.collectedAt !== undefined) {
     downgrade(" Evidence collectedAt is present but is not a date string.");
   } else {
-    finding.reason += " Evidence collectedAt: not supplied.";
+    downgrade(
+      " Evidence collectedAt: not supplied (the collector always emits it), so the evidence cannot be dated.",
+    );
+  }
+  if (ev.pendingReboot === undefined) {
+    downgrade(
+      " Evidence pendingReboot: not supplied (the collector always emits it), so whether the fix is live is unknown.",
+    );
   }
   return finding;
 }
@@ -1031,6 +1324,41 @@ function judgeEvidenceInner(ev: HostEvidence, source: string): Finding {
   for (const field of ["osCaption", "hostname"] as const) {
     if (ev[field] !== undefined && typeof ev[field] !== "string") {
       contradictions.push(`${field} is not a string`);
+    }
+  }
+  // osBuild must agree with a Server caption: caption Server 2022
+  // with build 17763 (Server 2019) means the file mixes two hosts
+  // or was hand-edited, so its KB claim is not positive evidence.
+  if (ev.osBuild !== undefined) {
+    if (
+      typeof ev.osBuild !== "string" ||
+      !/^\d+(\.\d+)?$/.test(ev.osBuild.trim())
+    ) {
+      contradictions.push(
+        `osBuild is ${JSON.stringify(ev.osBuild)}, not a build number string`,
+      );
+    } else {
+      const serverBuilds: Record<string, string> = {
+        "2012": "9200",
+        "2016": "14393",
+        "2019": "17763",
+        "2022": "20348",
+        "2025": "26100",
+      };
+      const captionYear = caption.match(
+        /server\s+(2012|2016|2019|2022|2025)/i,
+      )?.[1];
+      const expectedBuild = captionYear
+        ? /server\s+2012\s*r2/i.test(caption)
+          ? "9600"
+          : serverBuilds[captionYear]
+        : undefined;
+      const actualBuild = ev.osBuild.trim().split(".")[0] ?? "";
+      if (expectedBuild && actualBuild !== expectedBuild) {
+        contradictions.push(
+          `osBuild ${ev.osBuild} contradicts osCaption ${JSON.stringify(caption)} (expected build ${expectedBuild})`,
+        );
+      }
     }
   }
   for (const field of ["systemWebFileBuild", "systemWeb35FileBuild"] as const) {
@@ -1558,6 +1886,8 @@ export function scanTree(root: string, ignoreDirs: string[] = []): ScanResult {
         installsClassic: stage.installsClassic,
         negatedKbs: stage.negatedKbs,
         overwrittenKbs: stage.overwrittenKbs,
+        bakedInKbs: stage.bakedInKbs,
+        unprovenKbs: stage.unprovenKbs,
       },
     );
     let verdict = j.verdict;

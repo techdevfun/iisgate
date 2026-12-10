@@ -124,6 +124,8 @@ test("patched evidence elsewhere does not clear a VB app to safe", () => {
       iisgateEvidence: 1,
       hostname: "WEB01",
       osCaption: "Microsoft Windows Server 2022 Standard",
+      osBuild: "20348",
+      collectedAt: "2026-12-10T01:00:00.000Z",
       frameworkReleaseDword: 528040,
       installedKBs: ["KB5137287"],
       pendingReboot: false,
@@ -335,4 +337,106 @@ test("evidence type confusion traps exit 1 through the CLI", () => {
     assert.equal(r.code, 1, name);
     assert.equal(JSON.parse(r.stdout).overall, "AT-RISK", name);
   }
+});
+
+test("fixed-tag negation, directory copy and masked install traps exit 1", () => {
+  const fixed =
+    "FROM mcr.microsoft.com/dotnet/framework/aspnet:4.8.1-windowsservercore-ltsc2022-20261208\n";
+  const sc =
+    "FROM mcr.microsoft.com/windows/servercore/iis:windowsservercore-ltsc2022\n";
+  const cases = {
+    "fixed tag plus wusa uninstall exact KB":
+      fixed + "RUN wusa.exe /uninstall C:\\KB5137284.msu /quiet\n",
+    "fixed tag plus dism remove exact KB":
+      fixed +
+      "RUN dism /online /remove-package /packagename:Package_for_KB5137284\n",
+    "fixed alias inherited then uninstall": [
+      "FROM mcr.microsoft.com/dotnet/framework/aspnet:4.8.1-windowsservercore-ltsc2022-20261208 AS base",
+      "FROM base",
+      "RUN wusa.exe /uninstall /kb:5137284",
+      "",
+    ].join("\n"),
+    "directory COPY overwrites bound file":
+      sc +
+      "COPY KB5137287.msu C:\\app\\update.msu\nCOPY evil-dir/ C:\\app/\nRUN wusa.exe C:\\app\\update.msu /quiet\n",
+    "error-masked install":
+      sc + "RUN wusa.exe C:\\KB5137287.msu /quiet || exit 0\n",
+    "conditional install":
+      sc + "RUN if exist C:\\nope.msu wusa.exe C:\\KB5137287.msu /quiet\n",
+  };
+  for (const [name, dockerfile] of Object.entries(cases)) {
+    const dir = tempTree({ Dockerfile: dockerfile });
+    const r = run(["scan", dir, "--json"]);
+    assert.equal(r.code, 1, name);
+    const parsed = JSON.parse(r.stdout);
+    assert.equal(parsed.overall, "AT-RISK", name);
+    if (name.startsWith("fixed")) {
+      assert.match(parsed.findings[0].reason, /KB5137284/, name);
+    }
+  }
+  const controls = {
+    "fixed tag uninstall other KB":
+      fixed + "RUN wusa.exe /uninstall C:\\KB5137287.msu /quiet\n",
+    "fixed tag uninstall then reinstall exact KB":
+      fixed +
+      "RUN wusa.exe /uninstall C:\\KB5137284.msu && wusa.exe C:\\KB5137284.msu /quiet\n",
+    "directory COPY elsewhere keeps binding":
+      sc +
+      "COPY KB5137287.msu C:\\app\\update.msu\nCOPY evil-dir/ C:\\other/\nRUN wusa.exe C:\\app\\update.msu /quiet\n",
+  };
+  for (const [name, dockerfile] of Object.entries(controls)) {
+    const dir = tempTree({ Dockerfile: dockerfile });
+    const r = run(["scan", dir, "--json"]);
+    assert.equal(r.code, 0, name);
+    assert.equal(JSON.parse(r.stdout).overall, "PATCHED", name);
+  }
+});
+
+test("evidence missing fields or osBuild mismatch exits 1 through the CLI", () => {
+  const base = {
+    iisgateEvidence: 1,
+    hostname: "WEB01",
+    osCaption: "Microsoft Windows Server 2022 Standard",
+    osBuild: "20348",
+    collectedAt: "2026-12-10T01:00:00.000Z",
+    frameworkReleaseDword: 528040,
+    dotNet35Installed: true,
+    systemWebFileBuild: "4.8.4813.0",
+    systemWeb35FileBuild: "2.0.50727.9192",
+    installedKBs: ["KB5137287"],
+    pendingReboot: false,
+  };
+  const noCollectedAt = { ...base };
+  delete noCollectedAt.collectedAt;
+  const noPendingReboot = { ...base };
+  delete noPendingReboot.pendingReboot;
+  const cases = {
+    "missing collectedAt": noCollectedAt,
+    "missing pendingReboot": noPendingReboot,
+    "osBuild contradicts caption": { ...base, osBuild: "17763" },
+  };
+  for (const [name, evidence] of Object.entries(cases)) {
+    const dir = tempTree({ "evidence.json": JSON.stringify(evidence) });
+    const r = run(["scan", dir, "--json"]);
+    assert.equal(r.code, 1, name);
+    assert.equal(JSON.parse(r.stdout).overall, "AT-RISK", name);
+  }
+});
+
+test("init creates a missing nested directory, clean error on a file path", () => {
+  const root = mkdtempSync(join(tmpdir(), "iisgate-init-new-"));
+  const nested = join(root, "a", "b");
+  const first = run(["init", nested, "--json"]);
+  assert.equal(first.code, 0);
+  assert.ok(existsSync(join(nested, "iisgate.config.json")));
+  assert.ok(existsSync(join(nested, "example-evidence.json.example")));
+  const scan = run(["scan", nested, "--json"]);
+  assert.equal(scan.code, 2);
+  assert.equal(JSON.parse(scan.stdout).overall, "UNKNOWN");
+  const filePath = join(root, "a-file");
+  writeFileSync(filePath, "not a directory");
+  const bad = run(["init", filePath, "--json"]);
+  assert.equal(bad.code, 2);
+  assert.match(JSON.parse(bad.stdout).error, /cannot create init directory/);
+  assert.doesNotMatch(bad.stdout, /\n\s+at /);
 });

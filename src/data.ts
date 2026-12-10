@@ -184,6 +184,6 @@ export const HONEST_LIMITS: string[] = [
   "It cannot prove a host is clean. PATCHED means positive patch evidence was found, not that no compromise happened.",
   "WAF rules, legacy-path settings and other edge mitigations are not visible from artifacts and are never counted as a fix.",
   "web.config targetFramework is what an app targets, not proof of the framework installed on its host.",
-  "Evidence files are only as trustworthy as their collection; collectedAt is surfaced on every finding, and a malformed, pre-patch or future collectedAt blocks PATCHED.",
+  "Evidence files are only as trustworthy as their collection; collectedAt is surfaced on every finding, and a missing, malformed, pre-patch or future collectedAt, a missing pendingReboot, or an osBuild contradicting the osCaption blocks PATCHED.",
   "The built-in KB table covers Windows Server rows verified on 2026-12-10; client rows are taken from the Microsoft guide.",
 ];

@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  dockerfileFinalStage,
   dockerfileKbInstalls,
   judgeEvidence,
   judgeImage,
@@ -135,6 +136,8 @@ const baseEvidence = {
   iisgateEvidence: 1,
   hostname: "WEB01",
   osCaption: "Microsoft Windows Server 2022 Standard",
+  osBuild: "20348",
+  collectedAt: "2026-12-10T01:00:00.000Z",
   frameworkReleaseDword: 528040,
   dotNet35Installed: true,
   installedKBs: [],
@@ -218,6 +221,8 @@ test("3.5 build at highest fixed level patches even without OS", () => {
   const f = judgeEvidence(
     {
       iisgateEvidence: 1,
+      collectedAt: "2026-12-10T01:00:00.000Z",
+      pendingReboot: false,
       dotNet35Installed: true,
       systemWeb35FileBuild: "2.0.50727.9192",
       installedKBs: [],
@@ -232,6 +237,9 @@ test("3.5 OS-specific fixed build patches on that OS", () => {
     {
       iisgateEvidence: 1,
       osCaption: "Microsoft Windows Server 2016 Standard",
+      osBuild: "14393",
+      collectedAt: "2026-12-10T01:00:00.000Z",
+      pendingReboot: false,
       dotNet35Installed: true,
       systemWeb35FileBuild: "2.0.50727.8990",
       installedKBs: [],
@@ -286,6 +294,8 @@ test("4.8.1 on Windows 11 26H2 needs the higher fixed build", () => {
     {
       iisgateEvidence: 1,
       osCaption: "Microsoft Windows 11 Pro 26H2",
+      collectedAt: "2026-12-10T01:00:00.000Z",
+      pendingReboot: false,
       frameworkReleaseDword: 533320,
       systemWebFileBuild: "4.8.10011.0",
       installedKBs: [],
@@ -669,4 +679,170 @@ test("garbage, pre-patch and future collectedAt block PATCHED", () => {
     );
     assert.equal(f.verdict, "AT-RISK", collectedAt);
   }
+});
+
+function judgeDockerfile(df) {
+  const stage = dockerfileFinalStage(df);
+  assert.ok(stage, df);
+  return judgeImage(
+    stage.effectiveImage,
+    stage.kbInstalls,
+    stage.unrecognizedKbs,
+    {
+      installsClassic: stage.installsClassic,
+      negatedKbs: stage.negatedKbs,
+      overwrittenKbs: stage.overwrittenKbs,
+      bakedInKbs: stage.bakedInKbs,
+      unprovenKbs: stage.unprovenKbs,
+    },
+  );
+}
+
+const FIXED481 =
+  "FROM mcr.microsoft.com/dotnet/framework/aspnet:4.8.1-windowsservercore-ltsc2022-20261208\n";
+
+test("uninstalling the exact KB of a fixed tag negates the baked-in fix", () => {
+  for (const df of [
+    FIXED481 + "RUN wusa.exe /uninstall C:\\KB5137284.msu /quiet\n",
+    FIXED481 +
+      "RUN dism /online /remove-package /packagename:Package_for_KB5137284\n",
+    FIXED481 +
+      "RUN Remove-WindowsPackage -PackageName Package_for_KB5137284 -Online\n",
+    FIXED481.replace("\n", " AS base\n") +
+      "FROM base\nRUN wusa.exe /uninstall /kb:5137284\n",
+    FIXED481.replace("\n", " AS base\n") +
+      "RUN wusa.exe /uninstall C:\\KB5137284.msu /quiet\nFROM base\n",
+    // Unidentifiable uninstall target may remove the baked-in KB.
+    FIXED481 + "RUN wusa.exe /uninstall C:\\update.msu /quiet\n",
+  ]) {
+    const j = judgeDockerfile(df);
+    assert.equal(j.verdict, "AT-RISK", df);
+    assert.match(j.reason, /KB5137284/, df);
+  }
+  // Standalone judgeImage with a negated exact KB also blocks PATCHED.
+  const j = judgeImage(
+    "mcr.microsoft.com/dotnet/framework/aspnet:4.8.1-windowsservercore-ltsc2022-20261208",
+    [],
+    [],
+    { negatedKbs: ["KB5137284"] },
+  );
+  assert.equal(j.verdict, "AT-RISK");
+});
+
+test("fixed tag: removing another KB keeps PATCHED, reinstall restores it", () => {
+  assert.equal(
+    judgeDockerfile(
+      FIXED481 + "RUN wusa.exe /uninstall C:\\KB5137287.msu /quiet\n",
+    ).verdict,
+    "PATCHED",
+  );
+  assert.equal(
+    judgeDockerfile(
+      FIXED481 +
+        "RUN wusa.exe /uninstall C:\\KB5137284.msu && wusa.exe C:\\KB5137284.msu /quiet\n",
+    ).verdict,
+    "PATCHED",
+  );
+  // A masked reinstall does not restore the baked-in fix.
+  assert.equal(
+    judgeDockerfile(
+      FIXED481 +
+        "RUN wusa.exe /uninstall C:\\KB5137284.msu\nRUN wusa.exe C:\\KB5137284.msu /quiet || exit 0\n",
+    ).verdict,
+    "AT-RISK",
+  );
+});
+
+test("directory COPY/ADD deletes bindings under the destination", () => {
+  const sc =
+    "FROM mcr.microsoft.com/windows/servercore/iis:windowsservercore-ltsc2022\n";
+  const bound = "COPY KB5137287.msu C:\\app\\update.msu\n";
+  const install = "RUN wusa.exe C:\\app\\update.msu /quiet\n";
+  for (const df of [
+    sc + bound + "COPY evil-dir/ C:\\app/\n" + install,
+    sc + bound + "ADD evil-dir/ C:\\app/\n" + install,
+    sc + bound + "COPY evil-dir C:\\app\\\n" + install,
+    sc + bound + "COPY --from=build evil-dir/ C:\\app/\n" + install,
+    sc + bound + "COPY ./ C:\\app\\\n" + install,
+    sc + bound + "ADD payload.zip C:\\app\\\n" + install,
+    sc +
+      "COPY KB5137287.msu C:\\app\\sub\\update.msu\nCOPY evil-dir/ C:\\app/\nRUN wusa.exe C:\\app\\sub\\update.msu /quiet\n",
+  ]) {
+    assert.deepEqual(dockerfileKbInstalls(df), [], df);
+    assert.equal(judgeDockerfile(df).verdict, "AT-RISK", df);
+  }
+  // A directory copy elsewhere does not touch the binding.
+  assert.deepEqual(
+    dockerfileKbInstalls(sc + bound + "COPY evil-dir/ C:\\other/\n" + install),
+    ["KB5137287"],
+  );
+  // Re-copying the KB package after the directory copy rebinds it.
+  assert.deepEqual(
+    dockerfileKbInstalls(
+      sc + bound + "COPY evil-dir/ C:\\app/\n" + bound + install,
+    ),
+    ["KB5137287"],
+  );
+});
+
+test("error-masked or conditional installs are not positive evidence", () => {
+  const sc =
+    "FROM mcr.microsoft.com/windows/servercore/iis:windowsservercore-ltsc2022\n";
+  for (const run of [
+    "RUN wusa.exe C:\\KB5137287.msu /quiet || exit 0\n",
+    "RUN wusa.exe C:\\KB5137287.msu /quiet || true\n",
+    "RUN wusa.exe C:\\KB5137287.msu /quiet || echo install failed\n",
+    "RUN wusa.exe C:\\KB5137287.msu /quiet ; echo done\n",
+    "RUN if exist C:\\nope.msu wusa.exe C:\\KB5137287.msu /quiet\n",
+    'RUN powershell -Command "if (Test-Path C:\\\\kb.msu) { wusa.exe C:\\\\KB5137287.msu /quiet }"\n',
+    "RUN Test-Path C:\\kb.msu && wusa.exe C:\\KB5137287.msu /quiet\n",
+    'RUN powershell -Command "try { wusa.exe C:\\\\KB5137287.msu /quiet } catch {}"\n',
+  ]) {
+    const df = sc + run;
+    assert.deepEqual(dockerfileKbInstalls(df), [], run);
+    assert.equal(judgeDockerfile(df).verdict, "AT-RISK", run);
+  }
+  // Failure-propagating fallback and a later unconditional install count.
+  assert.deepEqual(
+    dockerfileKbInstalls(
+      sc + "RUN wusa.exe C:\\KB5137287.msu /quiet || exit 1\n",
+    ),
+    ["KB5137287"],
+  );
+  assert.deepEqual(
+    dockerfileKbInstalls(
+      sc +
+        "RUN wusa.exe C:\\KB5137287.msu /quiet || exit 0\nRUN wusa.exe C:\\KB5137287.msu /quiet\n",
+    ),
+    ["KB5137287"],
+  );
+});
+
+test("missing collectedAt or pendingReboot blocks PATCHED", () => {
+  for (const field of ["collectedAt", "pendingReboot"]) {
+    const ev = { ...baseEvidence, installedKBs: ["KB5137287"] };
+    delete ev[field];
+    const f = judgeEvidence(ev, "evidence.json");
+    assert.equal(f.verdict, "AT-RISK", field);
+    assert.match(f.reason, new RegExp(field + ": not supplied"), field);
+  }
+});
+
+test("osBuild contradicting osCaption blocks PATCHED", () => {
+  const mismatch = judgeEvidence(
+    { ...baseEvidence, osBuild: "17763", installedKBs: ["KB5137287"] },
+    "evidence.json",
+  );
+  assert.equal(mismatch.verdict, "AT-RISK");
+  assert.match(mismatch.reason, /osBuild 17763 contradicts osCaption/);
+  const match = judgeEvidence(
+    { ...baseEvidence, osBuild: "20348", installedKBs: ["KB5137287"] },
+    "evidence.json",
+  );
+  assert.equal(match.verdict, "PATCHED");
+  const numeric = judgeEvidence(
+    { ...baseEvidence, osBuild: 20348, installedKBs: ["KB5137287"] },
+    "evidence.json",
+  );
+  assert.equal(numeric.verdict, "AT-RISK");
 });
