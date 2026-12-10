@@ -1,0 +1,48 @@
+# iisgate 0.1.0 - offline verdict gate for CVE-2026-142748 (NemesIIS)
+
+$ node dist/cli.js scan examples/exposed-app
+iisgate scan: examples/exposed-app
+[EXPOSED] classic ASP.NET app (Default.aspx:1)
+  why: Classic ASP.NET page compiled as VB.NET by default (no language declared) is reachable in this tree and no positive patch evidence was found. Host patch state is not in these artifacts. App target evidence: web.config:4 targetFramework 4.8 (what the app targets, not proof of the installed host framework).
+  do:  Patch the hosting server or image with the exact KB for its OS and framework, restart, then hunt per the checklist. Supply host evidence to prove PATCHED.
+overall: EXPOSED (exit 1, 2 artifact(s) seen)
+exit: 1
+
+$ node dist/cli.js check examples/patched-host
+iisgate scan: examples/patched-host
+[PATCHED] host WEB01 (evidence.json fields installedKBs/systemWebFileBuild)
+  why: KB5137287 installed covers 4.8 on Windows Server 2022; KB5137287 installed covers 3.5 on Windows Server 2022.
+  do:  Patch evidence is positive. Still run the hunt checklist: patching does not prove the host was never compromised.
+overall: PATCHED (exit 0, 1 artifact(s) seen)
+exit: 0
+
+$ node dist/cli.js scan examples/core-app
+iisgate scan: examples/core-app
+[NOT-AFFECTED] ASP.NET Core app (core-app.csproj)
+  why: Project targets net8.0 with no classic ASP.NET (System.Web) artifacts. ASP.NET Core / .NET 5+ is not affected by CVE-2026-142748.
+  do:  No action for this CVE. Re-scan if classic artifacts are added.
+overall: NOT-AFFECTED (exit 0, 1 artifact(s) seen)
+exit: 0
+
+$ node dist/cli.js check examples/container
+iisgate scan: examples/container
+[PATCHED] image mcr.microsoft.com/dotnet/framework/aspnet:4.8.1-windowsservercore-ltsc2022-20261208 (fixed/Dockerfile:1)
+  why: Base image tag dated 20261208 is a fixed tag for .NET Framework 4.8.1 on ltsc2022 (fixed tags start 20261208).
+  do:  Rebuild and redeploy so running containers pick up the fixed base.
+[AT-RISK] image mcr.microsoft.com/dotnet/framework/aspnet:4.7.2-windowsservercore-ltsc2019-20261208 (no-fixed-tag/Dockerfile:1)
+  why: No fixed tag exists for .NET Framework 4.7.2 on ltsc2019; the base image cannot be fixed by retagging alone.
+  do:  Take the exact KB from the Microsoft Security Update Guide (https://msrc.microsoft.com/update-guide) and install it in the Dockerfile, or move to a fixed base image.
+[AT-RISK] image mcr.microsoft.com/windows/servercore/iis:windowsservercore-ltsc2022 (servercore/Dockerfile:1)
+  why: windows/servercore and servercore/iis images do not include the fix at any tag date; classic ASP.NET added on top would be unpatched.
+  do:  Take the exact KB from the Microsoft Security Update Guide (https://msrc.microsoft.com/update-guide) and install it in the Dockerfile, or move to a fixed base image.
+overall: AT-RISK (exit 1, 3 artifact(s) seen)
+exit: 1
+
+$ node dist/cli.js explain | head -n 6
+CVE-2026-142748 (NemesIIS), CVSS 9.8, patched 2026-12-08, CISA KEV 2026-12-09 (federal due 2026-12-12).
+Affected: Classic ASP.NET (System.Web) on .NET Framework 3.5, 4.6.2, 4.7, 4.7.1, 4.7.2, 4.8, 4.8.1 under IIS where ASP.NET runtime compilation is reachable.
+Not affected: ASP.NET Core / .NET Core / .NET 5+.
+Exploitation requires a reachable .aspx compiled as VB.NET, including pages with no language declared (VB is the default), per Zscaler. C#-only pages lower reachability but do not prove safety.
+
+Verdicts:
+exit: 0

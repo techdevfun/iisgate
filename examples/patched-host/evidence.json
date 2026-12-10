@@ -1,0 +1,14 @@
+{
+  "iisgateEvidence": 1,
+  "hostname": "WEB01",
+  "osCaption": "Microsoft Windows Server 2022 Standard",
+  "osBuild": "20348",
+  "collectedAt": "2026-12-10T01:00:00.000Z",
+  "frameworkReleaseDword": 528040,
+  "dotNet35Installed": true,
+  "systemWebFileBuild": "4.8.4813.0",
+  "systemWeb35FileBuild": "2.0.50727.9192",
+  "installedKBs": ["KB5137287"],
+  "pendingReboot": false,
+  "appPools": [{ "name": "DefaultAppPool", "managedRuntimeVersion": "v4.0" }]
+}

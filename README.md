@@ -1,2 +1,229 @@
 # iisgate
-Offline verdict gate for CVE-2026-142748 (NemesIIS): judges IIS and classic ASP.NET exposure from app trees, Dockerfiles, IIS config and host-evidence JSON. Zero dependencies, read-only.
+
+Offline verdict gate for CVE-2026-142748 (NemesIIS), the actively exploited
+classic ASP.NET flaw on IIS. Point it at an app tree, a Dockerfile, IIS
+config or host-evidence JSON and get a per-subject verdict with the exact
+next action. Zero dependencies, read-only, no network probing.
+
+![iisgate demo](demo/iisgate-demo.gif)
+
+## Why
+
+Microsoft patched CVE-2026-142748 on 2026-12-08 (CVSS 9.8, classic
+ASP.NET / System.Web on .NET Framework 3.5 and 4.6.2 to 4.8.1 under IIS).
+CISA added it to the Known Exploited Vulnerabilities catalog on
+2026-12-09 with a federal due date of 2026-12-12, and exploitation was
+reported within hours of disclosure. Unit 42 counted more than 1.2
+million internet-exposed ASP.NET instances on about 869,000 IPs in the
+week before the patch, over 90% of them IIS (researcher claim, checked
+2026-12-10).
+
+The hard part is inventory: legacy ASP.NET hides in third-party apps,
+forgotten servers and container base images, and the exact fix differs
+per OS and framework combination. ASP.NET Core and .NET 5+ are not
+affected, so scanning the wrong stack wastes the window.
+
+## Install (from source)
+
+iisgate is not published to npm yet. Build it from source:
+
+```bash
+git clone https://github.com/techdevfun/iisgate.git
+cd iisgate
+npm ci
+npm run build
+node dist/cli.js --help
+```
+
+Requires Node.js 20 or newer. There are no runtime dependencies.
+
+## Use
+
+```bash
+# Judge an app tree, a Dockerfile folder, or host evidence
+node dist/cli.js scan path/to/app
+node dist/cli.js scan path/to/evidence-folder --json
+
+# CI gate: same engine, exit code is the contract
+node dist/cli.js check path/to/app
+
+# Print the read-only PowerShell collector for a Windows host
+node dist/cli.js collect-script
+
+# CVE facts, verdict definitions, KB table, hunt checklist
+node dist/cli.js explain
+
+# Scaffold a config and an example evidence file
+node dist/cli.js init path/to/folder
+```
+
+Exit codes for `scan` and `check`: `0` only when everything found is
+PATCHED or NOT-AFFECTED with positive evidence, `1` when EXPOSED,
+NO-FIX or AT-RISK is present, `2` when the worst verdict is UNKNOWN
+(insufficient evidence). An empty directory is UNKNOWN, never safe.
+
+## Verdicts
+
+| Verdict | Meaning |
+|---|---|
+| EXPOSED | Affected framework plus a VB or default-language classic page reachable, with no positive patch evidence |
+| NO-FIX | Windows Server 2012/2012 R2 with classic ASP.NET: reported affected, no fix listed by Microsoft |
+| AT-RISK | Affected or unproven state that is not called safe: C#-only pages, pending reboot, ambiguous 3.5 build, no-fixed-tag image |
+| PATCHED | Positive evidence only (see below) |
+| NOT-AFFECTED | Positive evidence of a Core-only stack with no classic artifacts |
+| UNKNOWN | Insufficient evidence. Absence of evidence is never PATCHED |
+
+PATCHED requires one of: the fixed KB installed for that exact OS and
+framework combination, a System.Web file build at or above the fixed
+build for the branch, a fixed container base-image tag, or a Dockerfile
+`RUN` line that actually installs the KB. A comment mentioning a KB
+never counts. A pending reboot after the KB is AT-RISK, because the fix
+is not live yet.
+
+Reachability note: exploitation requires a reachable `.aspx` compiled as
+VB.NET, including pages with no language declared, because VB is the
+default (per Zscaler). C#-only pages lower reachability but do not prove
+safety, so they are AT-RISK, not safe.
+
+## What it reads
+
+- App trees: `.aspx`/`.ascx`/`.asax` page language, `web.config`
+  targetFramework (app-target evidence, not proof of the installed host
+  framework), project files (`net8.0` versus `net48`/System.Web).
+- `applicationHost.config`: app-pool runtime versions and bindings. A
+  `*:80`/`*:443` binding is reported as a hint, not proof of internet
+  exposure.
+- Dockerfiles: base-image tags and KB installs. Tags of
+  `mcr.microsoft.com/dotnet/framework/aspnet` dated 20261208 or later are
+  fixed only for 4.8 (ltsc2016/ltsc2019) and 4.8.1 (ltsc2022/ltsc2025).
+  3.5, 4.6.2, 4.7.x and 4.8-on-ltsc2022 have no fixed tag.
+  `windows/servercore` and `servercore/iis` do not include the fix at any
+  date; the update must be installed in the Dockerfile.
+- Host-evidence JSON (schema below), collected by `collect-script`.
+
+## Host evidence schema
+
+Run `iisgate collect-script` on a Windows host, review the printed
+PowerShell (it only reads registry, file versions, hotfixes and app
+pools), save its JSON output, then scan the folder offline:
+
+```json
+{
+  "iisgateEvidence": 1,
+  "hostname": "WEB01",
+  "osCaption": "Microsoft Windows Server 2022 Standard",
+  "osBuild": "20348",
+  "collectedAt": "2026-12-10T01:00:00.000Z",
+  "frameworkReleaseDword": 528040,
+  "dotNet35Installed": true,
+  "systemWebFileBuild": "4.8.4813.0",
+  "systemWeb35FileBuild": "2.0.50727.9192",
+  "installedKBs": ["KB5137287"],
+  "pendingReboot": false,
+  "appPools": [{ "name": "DefaultAppPool", "managedRuntimeVersion": "v4.0" }]
+}
+```
+
+Optional fields: `frameworkVersion`, `bindings`, `classicAspNetPresent`,
+`vbPagesReachable`. The Release DWORD maps with greater-or-equal
+thresholds (394802 = 4.6.2, 460798 = 4.7, 461308 = 4.7.1, 461808 =
+4.7.2, 528040 = 4.8, 533320 = 4.8.1).
+
+## Server KB table
+
+Verified 2026-12-10 against the Microsoft Security Update Guide. Scope
+is Windows Server; client rows exist in the guide and are not reproduced
+here, so client hosts fall back to file-build evidence or the guide.
+
+| OS | Covers | KB |
+|---|---|---|
+| Windows Server 2016 | 3.5 + 4.6.2 to 4.7.2 | KB5134786 |
+| Windows Server 2016 | 4.8 | KB5137295 |
+| Windows Server 2019 | 3.5 + 4.6.2 to 4.7.2 | KB5137290 |
+| Windows Server 2019 | 3.5 + 4.8 | KB5137289 |
+| Windows Server 2022 | 3.5 + 4.8 | KB5137287 |
+| Windows Server 2022 | 3.5 + 4.8.1 | KB5137284 |
+| Windows Server 2025 | 3.5 + 4.8.1 | KB5137282 |
+
+Fixed System.Web builds: 4.8.1 to 4.8.9366.0 (Windows 11 26H2 to
+4.8.10011.0), 4.8 to 4.8.4813.0, 4.6.2 to 4.7.2 to 4.7.4152.0, 3.5 to
+2.0.50727.9192 (Win10 21H2+/Server 2022/2025), 2.0.50727.9077
+(1809/Server 2019) or 2.0.50727.8990 (1607/Server 2016). A 3.5 build
+between 8990 and 9191 without OS context is AT-RISK, not PATCHED.
+
+## Hunt checklist
+
+Patching is not the finish line; responders report web shells and stolen
+machine keys surviving the patch.
+
+1. Install the December 2026 .NET Framework update for the exact OS and
+   framework combination, then restart the host.
+2. Hunt for web shells and other persistence before closing the ticket.
+3. If compromise is suspected, rotate ASP.NET machine keys.
+4. Review IIS logs from 2026-12-08 onward for suspicious requests to
+   classic ASP.NET applications.
+5. Isolate Windows Server 2012 and 2012 R2 hosts: no fix is listed for
+   them, so they should not stay reachable while you plan the exit.
+
+## How it compares
+
+Checked 2026-12-10. Sources: Qualys blog on NemesIIS (QID 92532),
+Microsoft Security Update Guide, Unit 42 and Rapid7 reporting.
+
+| Option | What it does | Where iisgate differs |
+|---|---|---|
+| Qualys VMDR (QID 92532) | Agent/authenticated detection of the December .NET update across a fleet, with remediation deployment | Needs license, agent or credentials and network reach; does not judge a repo or Dockerfile in CI before deploy |
+| Tenable / Rapid7 authenticated scanning | Credentialed host checks and continuous monitoring | Same license and reach cost; blind to source trees and image tags that have not shipped yet |
+| Microsoft Security Update Guide / Windows Update | Authoritative KB table; actually installs the fix | A reference and an installer, not a judge over your app tree, image tag or evidence file |
+| WAF virtual patching | Blocks known request patterns at the edge | Temporary cover; encoded variants can miss, and it proves nothing about patch state |
+
+### Where rivals beat us
+
+Authenticated fleet scanners see real installed state across thousands
+of hosts, monitor continuously, and can deploy remediation. iisgate sees
+only the artifacts you hand it and cannot prove a host is clean. It is a
+pre-deploy and evidence gate, not a fleet scanner replacement.
+
+## Honest limits
+
+- Offline artifact judgment only: iisgate never probes a network, a port
+  or a live IIS instance, and contains no exploit content.
+- Without a host-evidence file it cannot see live host state: installed
+  updates, running app pools or restart status.
+- It cannot prove a host is clean. PATCHED means positive patch evidence
+  was found, not that no compromise happened.
+- WAF rules, legacy-path settings and other edge mitigations are not
+  visible from artifacts and are never counted as a fix.
+- `web.config` targetFramework is what an app targets, not proof of the
+  framework installed on its host.
+- Evidence files are only as trustworthy as their collection; check the
+  `collectedAt` field before trusting a verdict.
+- The built-in KB table covers Windows Server rows verified on
+  2026-12-10; take client KBs from the Microsoft Security Update Guide:
+  https://msrc.microsoft.com/update-guide
+
+## Examples
+
+`examples/exposed-app` (EXPOSED), `examples/patched-host` (PATCHED),
+`examples/core-app` (NOT-AFFECTED), and `examples/container/` with
+fixed, servercore and no-fixed-tag Dockerfile cases.
+
+## Roadmap
+
+- SARIF output for code-scanning dashboards.
+- Client KB rows once verified row by row against the guide.
+- A GitHub Action wrapper around `check`.
+
+## Sources
+
+Checked 2026-12-10: Microsoft Security Update Guide entry for
+CVE-2026-142748 (patch, KB and build tables); Unit 42 reporting
+(exploitation and exposure counts, researcher claims); Rapid7 and
+Qualys reporting (active exploitation; Qualys QID 92532,
+https://blog.qualys.com/vulnerabilities-threat-research/2026/12/09/nemesiis-cve-2026-142748-find-and-fix-exploited-asp-net-servers-now);
+CISA Known Exploited Vulnerabilities catalog (added 2026-12-09, federal
+due 2026-12-12); Zscaler (VB.NET compilation reachability).
+
+## License
+
+MIT. See [LICENSE](LICENSE).
