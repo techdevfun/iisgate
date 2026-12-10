@@ -197,6 +197,18 @@ function heredocMarkers(
 function logicalLines(content: string): LogicalLine[] {
   const rawLines = content.split(/\r?\n/);
   const out: LogicalLine[] = [];
+  // A parser directive can move the escape character to a
+  // backtick, in which case a trailing backslash is a Windows
+  // path separator, never a line continuation.
+  let escapeChar = "\\";
+  for (const raw of rawLines) {
+    const directive = raw.trim().match(/^#\s*escape\s*=\s*([\\`])\s*$/i);
+    if (directive?.[1]) {
+      escapeChar = directive[1];
+      break;
+    }
+    if (raw.trim() !== "" && !raw.trim().startsWith("#")) break;
+  }
   let i = 0;
   while (i < rawLines.length) {
     const first = (rawLines[i] ?? "").trim();
@@ -212,7 +224,23 @@ function logicalLines(content: string): LogicalLine[] {
       const line = (rawLines[i] ?? "").trim();
       i += 1;
       if (line.startsWith("#")) continue;
-      if (line.endsWith("\\") || line.endsWith("`")) {
+      // A WORKDIR / COPY / ADD / ARG / ENV line ending in a
+      // Windows path separator (WORKDIR C:\) names that path;
+      // the backslash is not a continuation that swallows the
+      // next instruction. A separated continuation token
+      // (a trailing space then the escape character) still
+      // joins, as does any other instruction line.
+      const pathTrailingBackslash =
+        escapeChar === "\\" &&
+        current === "" &&
+        /^(?:workdir|copy|add|arg|env)\b/i.test(line) &&
+        /(?:[A-Za-z]:|\\\\)[^\s]*\\$/.test(line) &&
+        !/\s\\$/.test(line);
+      if (
+        !pathTrailingBackslash &&
+        (line.endsWith(escapeChar) ||
+          (escapeChar === "\\" && line.endsWith("`")))
+      ) {
         current += line.slice(0, -1) + " ";
       } else {
         current += line;
@@ -2677,6 +2705,116 @@ const BUILDER_GATE_RE = new RegExp(
 );
 const BUILDER_BARE_RE = new RegExp("^(?:" + BUILDER_VERBS + ")\\b", "i");
 
+/** End index (exclusive) of the balanced (...) at text[0], or -1. */
+function balancedParenEnd(text: string): number {
+  let depth = 0;
+  let quote: string | null = null;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i] ?? "";
+    if (quote) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === "(" || ch === "{" || ch === "[") depth += 1;
+    else if (ch === ")" || ch === "}" || ch === "]") {
+      depth -= 1;
+      if (depth === 0) return i + 1;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Expand a double-quoted string the way PowerShell builds it:
+ * $env:VAR, %VAR%, a known string variable, $PWD, and a
+ * $(...) subexpression, which executes, so a builder inside
+ * it ("$((Get-Content env:SystemDrive))\app\update.msu",
+ * "$((Get-Variable a).Value)\app\update.msu",
+ * "$((gl).Path)\update.msu") interpolates the value it
+ * returns, exactly like the concatenation form. Null when any
+ * part cannot be derived; never a guessed path.
+ */
+function expandDoubleQuoted(
+  inner: string,
+  psVars?: Map<string, PsVar>,
+  envVars?: Map<string, StageVar>,
+  workdir?: string,
+): string | null {
+  let out = "";
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i] ?? "";
+    if (ch === "`" && i + 1 < inner.length) {
+      // A backtick escapes the next character in PowerShell.
+      out += inner[i + 1] ?? "";
+      i += 1;
+      continue;
+    }
+    if (ch === "%") {
+      const cmd = inner.slice(i).match(/^%([A-Za-z_][A-Za-z0-9_()]*)%/);
+      if (cmd?.[1]) {
+        const value = envValue(envVars, cmd[1]);
+        if (value === null) return null;
+        out += value;
+        i += cmd[0].length - 1;
+        continue;
+      }
+    }
+    if (ch !== "$") {
+      out += ch;
+      continue;
+    }
+    const tail = inner.slice(i);
+    if (tail.startsWith("$(")) {
+      const end = balancedParenEnd(tail.slice(1));
+      if (end < 0) return null;
+      const expr = tail.slice(2, 1 + end - 1);
+      const value =
+        strictLiteralExpr(expr, psVars, envVars, workdir) ??
+        deriveBuilderExpression(expr, psVars, envVars, workdir);
+      if (value === null) return null;
+      out += value;
+      i += 1 + end - 1;
+      continue;
+    }
+    const envRef = tail.match(
+      /^\$\{env:([A-Za-z_][A-Za-z0-9_()]*)\}|^\$env:([A-Za-z_][A-Za-z0-9_()]*)/i,
+    );
+    if (envRef) {
+      const value = envValue(envVars, envRef[1] ?? envRef[2] ?? "");
+      if (value === null) return null;
+      out += value;
+      i += envRef[0].length - 1;
+      continue;
+    }
+    const ref = tail.match(
+      /^\$\{(?:(?:script|global|local|private|variable):)?([A-Za-z_][A-Za-z0-9_]*)\}|^\$(?:(?:script|global|local|private|variable):)?([A-Za-z_][A-Za-z0-9_]*)/i,
+    );
+    if (!ref) {
+      out += ch;
+      continue;
+    }
+    const name = ref[1] ?? ref[2] ?? "";
+    if (/^(null|true|false)$/i.test(name)) {
+      out += ref[0];
+      i += ref[0].length - 1;
+      continue;
+    }
+    if (/^pwd$/i.test(name)) {
+      if (!workdir) return null;
+      out += workdir;
+      i += ref[0].length - 1;
+      continue;
+    }
+    const known = psVars?.get(name.toLowerCase());
+    if (known?.kind === "string") out += known.value;
+    else if (known?.kind === "array") out += known.items.join(" ");
+    else return null;
+    i += ref[0].length - 1;
+  }
+  return out;
+}
+
 /**
  * A call argument derivable as one literal string: a quoted or bare
  * literal, a parenthesized literal, a known string variable, or a
@@ -2695,39 +2833,43 @@ function literalCallArg(
   if (quoted) {
     const inner = quoted[2] ?? "";
     if (quoted[1] !== '"') return inner;
-    // A double-quoted string expands $env:VAR (and %VAR% under
-    // cmd) when the shell builds it: "$env:SystemDrive\app\..."
-    // names the expanded path. An underivable name is null.
-    let ok = true;
-    let expanded = inner.replace(
-      /\$\{env:([A-Za-z_][A-Za-z0-9_()]*)\}|\$env:([A-Za-z_][A-Za-z0-9_()]*)|%([A-Za-z_][A-Za-z0-9_()]*)%/gi,
-      (whole, braced: string, plain: string, cmd: string) => {
-        const value = envValue(envVars, braced ?? plain ?? cmd ?? "");
-        if (value === null) ok = false;
-        return value ?? whole;
-      },
+    return expandDoubleQuoted(inner, psVars, envVars, workdir);
+  }
+  // A [string] cast and a .ToString() suffix name the string
+  // form of the value they wrap, for every builder, prefix
+  // variable and bound argument alike: ([string]$a +
+  // '\app\update.msu'), ([string](gc env:SystemDrive) +
+  // '\app\update.msu') and ((Get-Variable a).Value.ToString()
+  // + '\app\update.msu') derive like the bare forms. The
+  // [string]::Concat static builder is not a cast.
+  const cast = trimmed.match(
+    /^\[\s*(?:system\.)?string\s*\]\s*(?!::)([\s\S]+)$/i,
+  );
+  if (cast?.[1]) {
+    return (
+      strictLiteralExpr(cast[1], psVars, envVars, workdir) ??
+      literalCallArg(cast[1], psVars, envVars, workdir)
     );
-    // A known string variable interpolates the same way:
-    // "$a\app\update.msu" with $a='C:' names that path. An
-    // underivable variable is null, never a guessed path.
-    expanded = expanded.replace(
-      /\$\(\s*\$(?:(?:script|global|local|private|variable):)?([A-Za-z_][A-Za-z0-9_]*)(?:\s*\.\s*(?:path|providerpath|value|fullname))?\s*\)|\$\{(?:(?:script|global|local|private|variable):)?([A-Za-z_][A-Za-z0-9_]*)\}|\$(?:(?:script|global|local|private|variable):)?([A-Za-z_][A-Za-z0-9_]*)/gi,
-      (whole, sub: string, braced: string, plain: string) => {
-        const name = sub ?? braced ?? plain ?? "";
-        if (/^(null|true|false)$/i.test(name)) return whole;
-        if (/^pwd$/i.test(name)) {
-          if (workdir) return workdir;
-          ok = false;
-          return whole;
-        }
-        const known = psVars?.get(name.toLowerCase());
-        if (known?.kind === "string") return known.value;
-        if (known?.kind === "array") return known.items.join(" ");
-        ok = false;
-        return whole;
-      },
+  }
+  if (/\.\s*tostring\s*\(\s*\)$/i.test(trimmed)) {
+    const base = trimmed.replace(/\.\s*tostring\s*\(\s*\)$/i, "");
+    return (
+      strictLiteralExpr(base, psVars, envVars, workdir) ??
+      literalCallArg(base, psVars, envVars, workdir)
     );
-    return ok ? expanded : null;
+  }
+  // A $(...) subexpression in argument position executes and
+  // names the value it returns, like the parenthesized form.
+  const subExpr = trimmed.match(/^\$\(([\s\S]*)\)$/);
+  if (
+    subExpr?.[1] !== undefined &&
+    balancedParenEnd(trimmed.slice(1)) === trimmed.length - 1
+  ) {
+    return (
+      strictLiteralExpr(subExpr[1], psVars, envVars, workdir) ??
+      deriveBuilderExpression(subExpr[1], psVars, envVars, workdir) ??
+      literalCallArg(subExpr[1], psVars, envVars, workdir)
+    );
   }
   // A builder expression in argument position (Resolve-Path,
   // (Get-Item env:SystemDrive).Value, (Get-Location).Path, $PWD)
@@ -2787,6 +2929,9 @@ function literalCallArg(
   if (varRef?.[1]) {
     const known = psVars?.get(varRef[1].toLowerCase());
     return known?.kind === "string" ? known.value : null;
+  }
+  if (/^\$/.test(trimmed)) {
+    return strictLiteralExpr(trimmed, psVars, envVars, workdir);
   }
   const joinPath = trimmed.match(
     /^(?:[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)+\\)?join-path\s+([\s\S]*)$/i,
@@ -2860,13 +3005,19 @@ function splitParenMember(
         if (!rest.startsWith(".")) {
           return { core: trimmed.slice(1, i), member: null, end: i + 1 };
         }
+        // A member chain ending in .ToString() names the
+        // string form of that member, like the bare member:
+        // (Get-Variable a).Value.ToString(), (gl).Path.ToString().
         const member = rest.match(
-          /^\.\s*(value|path|providerpath|fullname|name|directoryname|extension|tostring\s*\(\s*\))(?![A-Za-z0-9_])/i,
+          /^((?:\s*\.\s*(?:value|path|providerpath|fullname|name|directoryname|extension)(?![A-Za-z0-9_]))+(?:\s*\.\s*tostring\s*\(\s*\))?|\s*\.\s*tostring\s*\(\s*\))/i,
         );
         if (!member?.[1]) return null;
         return {
           core: trimmed.slice(1, i),
-          member: member[1].toLowerCase().replace(/[\s()]/g, ""),
+          member: member[1]
+            .toLowerCase()
+            .replace(/[\s()]/g, "")
+            .replace(/^\./, ""),
           end:
             i +
             1 +
@@ -2924,17 +3075,36 @@ function deriveBuilderExpression(
   workdir?: string,
 ): string | null {
   const trimmed = expr.trim().replace(/;$/, "");
+  const cast = trimmed.match(
+    /^\[\s*(?:system\.)?string\s*\]\s*(?!::)([\s\S]+)$/i,
+  );
+  if (cast?.[1]) {
+    return (
+      deriveBuilderExpression(cast[1], psVars, envVars, workdir) ??
+      strictLiteralExpr(cast[1], psVars, envVars, workdir)
+    );
+  }
   const pwd = trimmed.match(
-    /^\$(?:\{pwd\}|pwd)(?:\s*\.\s*(path|providerpath))?$/i,
+    /^\$(?:\{pwd\}|pwd)(?:\s*\.\s*(?:path|providerpath)(?:\s*\.\s*tostring\s*\(\s*\))?|\s*\.\s*tostring\s*\(\s*\))?$/i,
   );
   if (pwd) return workdir ? workdir : null;
   const sub = trimmed.match(/^\$\(([\s\S]*)\)$/);
-  if (sub)
-    return deriveBuilderExpression(sub[1] ?? "", psVars, envVars, workdir);
+  if (sub && balancedParenEnd(trimmed.slice(1)) === trimmed.length - 1) {
+    return (
+      deriveBuilderExpression(sub[1] ?? "", psVars, envVars, workdir) ??
+      strictLiteralExpr(sub[1] ?? "", psVars, envVars, workdir)
+    );
+  }
   const parenMember = splitParenMember(trimmed);
   if (parenMember && parenMember.end !== trimmed.length) return null;
   const core = (parenMember ? parenMember.core : trimmed).trim();
-  const member = parenMember?.member ?? null;
+  // A trailing .ToString() in a member chain names the string
+  // form of that member, so it derives like the bare member.
+  const rawMember = parenMember?.member ?? null;
+  const member =
+    rawMember !== null && rawMember.endsWith(".tostring")
+      ? rawMember.slice(0, -".tostring".length)
+      : rawMember;
   const head = core.match(BUILDER_HEAD_RE);
   if (!head?.[1]) {
     // A parenthesized builder with a member, one level in:
@@ -3130,6 +3300,38 @@ function strictLiteralExpr(
   if (/^(['"])[\s\S]*\1$/.test(trimmed)) {
     return literalCallArg(trimmed, psVars, envVars, workdir);
   }
+  // A [string] cast, a $(...) subexpression and a .ToString()
+  // suffix name the string form of the value they wrap, for
+  // every builder, prefix variable and bound argument alike.
+  const cast = trimmed.match(
+    /^\[\s*(?:system\.)?string\s*\]\s*(?!::)([\s\S]+)$/i,
+  );
+  if (cast?.[1]) {
+    return (
+      strictLiteralExpr(cast[1], psVars, envVars, workdir) ??
+      literalCallArg(cast[1], psVars, envVars, workdir)
+    );
+  }
+  const subExpr = trimmed.match(/^\$\(([\s\S]*)\)$/);
+  if (
+    subExpr?.[1] !== undefined &&
+    balancedParenEnd(trimmed.slice(1)) === trimmed.length - 1
+  ) {
+    return (
+      strictLiteralExpr(subExpr[1], psVars, envVars, workdir) ??
+      deriveBuilderExpression(subExpr[1], psVars, envVars, workdir)
+    );
+  }
+  if (/\.\s*tostring\s*\(\s*\)$/i.test(trimmed)) {
+    const base = trimmed.replace(/\.\s*tostring\s*\(\s*\)$/i, "");
+    const derived =
+      strictLiteralExpr(base, psVars, envVars, workdir) ??
+      deriveBuilderExpression(base, psVars, envVars, workdir);
+    if (derived !== null) return derived;
+    // A concatenation whose last part carries the suffix
+    // derives through the concatenation handling below.
+    if (splitTopLevel(trimmed, "+").length <= 1) return null;
+  }
   const concatParts = splitTopLevel(trimmed, "+");
   if (concatParts.length > 1) {
     const values = concatParts.map((part) =>
@@ -3151,12 +3353,14 @@ function strictLiteralExpr(
     return known?.kind === "string" ? known.value : null;
   }
   const memberRef = trimmed.match(
-    /^\$(?:(?:script|global|local|private|variable):)?([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*(value|fullname|path|providerpath|name|directoryname|extension)$/i,
+    /^\$(?:\{(?:(?:script|global|local|private|variable):)?([A-Za-z_][A-Za-z0-9_]*)\}|(?:(?:script|global|local|private|variable):)?([A-Za-z_][A-Za-z0-9_]*))\s*\.\s*(value|fullname|path|providerpath|name|directoryname|extension)$/i,
   );
-  if (memberRef?.[1] && memberRef[2]) {
-    const known = psVars?.get(memberRef[1].toLowerCase());
+  const memberVar = memberRef?.[1] ?? memberRef?.[2];
+  if (memberVar && memberRef?.[3]) {
+    if (/^pwd$/i.test(memberVar)) return workdir ? workdir : null;
+    const known = psVars?.get(memberVar.toLowerCase());
     if (known?.kind !== "string") return null;
-    const member = memberRef[2].toLowerCase();
+    const member = memberRef[3].toLowerCase();
     if (member === "name") return baseName(known.value);
     if (member === "directoryname") {
       const at = Math.max(
@@ -3524,6 +3728,24 @@ function normalizeStringConcat(
   }
   for (let i = 0; i < 10; i++) {
     out = normalizeStaticBuilders(out, envVars, workdir);
+    // A [string] cast or a .ToString() suffix on a literal
+    // names that literal, so the path lands in the same
+    // position as the bare form once a builder, prefix
+    // variable or bound argument has folded to a literal:
+    // ([string]'C:' + '\app\update.msu'), 'C:\app\update.msu'
+    // .ToString(). The [string]::Concat builder is not a cast.
+    out = out.replace(
+      /\[\s*(?:system\.)?string\s*\]\s*\(\s*(['"])([^'"]*)\1\s*\)/gi,
+      (_whole, _q: string, a: string) => `'${a}'`,
+    );
+    out = out.replace(
+      /\[\s*(?:system\.)?string\s*\]\s*(['"])([^'"]*)\1/gi,
+      (_whole, q: string, a: string) => `${q}${a}${q}`,
+    );
+    out = out.replace(
+      /(['"])([^'"]*)\1\s*\.\s*tostring\s*\(\s*\)/gi,
+      (_whole, q: string, a: string) => `${q}${a}${q}`,
+    );
     // Escaped double quotes inside a -Command string join the same
     // way: & (\"wu\" + \"sa.exe\") runs wusa.exe.
     let joined = out.replace(
@@ -4373,6 +4595,79 @@ function bindPsFunction(
   };
   const safeRaw = (raw: string | null): string | null =>
     raw !== null && !/["$`]/.test(raw) ? raw : null;
+  // The raw value a bound form names inside a $(...)
+  // subexpression in a double-quoted string: "$($args[0])"
+  // indexes $args (unlike "$args[0]", where [0] is literal
+  // text), and a [string] cast or .ToString() suffix names
+  // the same string form. Undefined when the expression is
+  // not a bound form at all, so a builder subexpression is
+  // left for the builder folding downstream; null when a
+  // bound form cannot be derived.
+  const boundRawForExpr = (exprRaw: string): string | null | undefined => {
+    const expr = exprRaw.trim();
+    const cast = expr.match(
+      /^\[\s*(?:system\.)?string\s*\]\s*(?!::)([\s\S]+)$/i,
+    );
+    if (cast?.[1]) return boundRawForExpr(cast[1]);
+    if (/\.\s*tostring\s*\(\s*\)$/i.test(expr)) {
+      return boundRawForExpr(expr.replace(/\.\s*tostring\s*\(\s*\)$/i, ""));
+    }
+    if (expr.startsWith("(") && balancedParenEnd(expr) === expr.length) {
+      return boundRawForExpr(expr.slice(1, -1));
+    }
+    const concatParts = splitTopLevel(expr, "+");
+    if (concatParts.length > 1) {
+      const values: string[] = [];
+      let anyBound = false;
+      for (const part of concatParts) {
+        const boundValue = boundRawForExpr(part);
+        if (boundValue !== undefined) anyBound = true;
+        const value =
+          boundValue === undefined ? literalCallArg(part, psVars) : boundValue;
+        if (value === null) return anyBound ? null : undefined;
+        values.push(value);
+      }
+      return anyBound ? values.join("") : undefined;
+    }
+    const ref = expr.match(
+      /^\$(?:\{(?:(?:script|global|local|private|variable):)?([A-Za-z_][A-Za-z0-9_]*)\}|(?:(?:script|global|local|private|variable):)?([A-Za-z_][A-Za-z0-9_]*))(\s*\[[^\]]*\])?(?:\s*\.\s*(value|fullname|path|providerpath|name|directoryname|extension))?$/i,
+    );
+    if (!ref) return undefined;
+    const name = (ref[1] ?? ref[2] ?? "").toLowerCase();
+    const indexSuffix = ref[3] ?? "";
+    const member = ref[4]?.toLowerCase();
+    const memberValue = (raw: string): string => {
+      if (member === "name") return baseName(raw);
+      if (member === "directoryname") {
+        const at = Math.max(raw.lastIndexOf("\\"), raw.lastIndexOf("/"));
+        return at > 0 ? raw.slice(0, at) : "";
+      }
+      if (member === "extension") {
+        return baseName(raw).match(/\.[^.]*$/)?.[0] ?? "";
+      }
+      return raw;
+    };
+    if (name === "args") {
+      if (indexSuffix !== "") {
+        const inner = indexSuffix.match(/\[\s*([^\]]*)\]/)?.[1] ?? "";
+        const picked = argsSelection(inner);
+        if (picked === null) return null;
+        const raws = picked.map((item) => safeRaw(item.raw));
+        return raws.every((raw) => raw !== null)
+          ? memberValue(raws.join(" "))
+          : null;
+      }
+      const raws = rest.map((item) => safeRaw(item.raw));
+      return rest.length > 0 && raws.every((raw) => raw !== null)
+        ? memberValue(raws.join(" "))
+        : null;
+    }
+    const value = bound.get(name);
+    if (value === undefined) return undefined;
+    if (indexSuffix !== "") return null;
+    const raw = safeRaw(value.raw);
+    return raw === null ? null : memberValue(raw);
+  };
   // Substitute bound parameters and $args, quote-aware: single
   // quotes are literal, a double-quoted string interpolates the
   // raw value (and "$args[0]" there is $args plus the literal
@@ -4410,6 +4705,24 @@ function bindPsFunction(
       continue;
     }
     const tail = fn.body.slice(i);
+    if (quote === '"' && tail.startsWith("$(")) {
+      const end = balancedParenEnd(tail.slice(1));
+      if (end > 0) {
+        const raw = boundRawForExpr(tail.slice(2, 1 + end - 1));
+        if (raw !== undefined && raw !== null) {
+          body += raw;
+          i += 1 + end - 1;
+          continue;
+        }
+        if (raw === null) {
+          // A bound form that cannot be derived stays in
+          // place, so the segment blocks a safe verdict.
+          body += tail.slice(0, 1 + end);
+          i += 1 + end - 1;
+          continue;
+        }
+      }
+    }
     const braced = tail.match(
       /^\$\{(?:(?:script|global|local|private|variable):)?([A-Za-z_][A-Za-z0-9_]*)\}(\s*\[[^\]]*\])?/i,
     );
@@ -4443,7 +4756,11 @@ function bindPsFunction(
             picked.length > 0
               ? picked.map((item) => item.rendered).join(" ")
               : "$null";
-          i += ref[0].length - 1;
+          // $args[0].ToString() names the same string form.
+          const toString = tail
+            .slice(ref[0].length)
+            .match(/^\s*\.\s*tostring\s*\(\s*\)/i);
+          i += ref[0].length + (toString?.[0].length ?? 0) - 1;
           continue;
         }
       } else if (rest.length > 0) {
@@ -4469,12 +4786,18 @@ function bindPsFunction(
       i += ref[0].length - indexSuffix.length - 1;
       continue;
     }
-    if (indexSuffix !== "" || /^\s*\./.test(tail.slice(ref[0].length))) {
+    const toString = tail
+      .slice(ref[0].length)
+      .match(/^\s*\.\s*tostring\s*\(\s*\)/i);
+    if (
+      indexSuffix !== "" ||
+      (/^\s*\./.test(tail.slice(ref[0].length)) && !toString)
+    ) {
       body += ch;
       continue;
     }
     body += value.rendered;
-    i += ref[0].length - 1;
+    i += ref[0].length + (toString?.[0].length ?? 0) - 1;
   }
   return body;
 }
@@ -5426,7 +5749,24 @@ function substitutePsVars(
     }
     const tail = segment.slice(i);
     // A $(...) subexpression inside a double-quoted string
-    // executes: "$($a)\app\update.msu" interpolates $a.
+    // executes: "$($a)\app\update.msu" interpolates $a, and
+    // the cast / .ToString() forms name the same string.
+    if (quote === '"' && tail.startsWith("$(")) {
+      const end = balancedParenEnd(tail.slice(1));
+      if (end > 0) {
+        const value = strictLiteralExpr(
+          tail.slice(2, 1 + end - 1),
+          psVars,
+          undefined,
+          workdir,
+        );
+        if (value !== null && !/["$`]/.test(value)) {
+          out += value;
+          i += 1 + end - 1;
+          continue;
+        }
+      }
+    }
     const sub =
       quote === '"'
         ? tail.match(
@@ -5448,7 +5788,9 @@ function substitutePsVars(
       // suffix is consumed with the reference.
       const member = tail
         .slice(ref[0].length)
-        .match(/^\s*\.\s*(?:path|providerpath)\b/i);
+        .match(
+          /^\s*\.\s*(?:(?:path|providerpath)(?:\s*\.\s*tostring\s*\(\s*\))?|tostring\s*\(\s*\))/i,
+        );
       const consumed = ref[0].length + (sub ? 0 : (member?.[0].length ?? 0));
       out += quote === '"' ? workdir : quoteLiteral(workdir);
       i += consumed - 1;
@@ -5474,7 +5816,7 @@ function substitutePsVars(
     }
     const after = tail.slice(ref[0].length);
     const member = after.match(
-      /^\s*\.\s*(value|fullname|path|providerpath|name|directoryname|extension)\b/i,
+      /^\s*\.\s*(value|fullname|path|providerpath|name|directoryname|extension)(?:\s*\.\s*tostring\s*\(\s*\))?\b/i,
     );
     if (member?.[1]) {
       if (known?.kind !== "string") {
@@ -5483,6 +5825,18 @@ function substitutePsVars(
       }
       out += quoteLiteral(memberValue(known.value, member[1]));
       i += ref[0].length + member[0].length - 1;
+      continue;
+    }
+    // $a.ToString() names the string form of $a, like the
+    // bare variable and every builder form.
+    const toString = after.match(/^\s*\.\s*tostring\s*\(\s*\)/i);
+    if (toString) {
+      if (known?.kind !== "string") {
+        out += ch;
+        continue;
+      }
+      out += quoteLiteral(known.value);
+      i += ref[0].length + toString[0].length - 1;
       continue;
     }
     const index = after.match(/^\s*\[\s*(-?\d+)\s*\]/);
@@ -5501,7 +5855,11 @@ function substitutePsVars(
         continue;
       }
       out += quoteLiteral(item);
-      i += ref[0].length + index[0].length - 1;
+      const indexToString = after
+        .slice(index[0].length)
+        .match(/^\s*\.\s*tostring\s*\(\s*\)/i);
+      i +=
+        ref[0].length + index[0].length + (indexToString?.[0].length ?? 0) - 1;
       continue;
     }
     if (/^\s*[.:[]/.test(after)) {
@@ -5622,6 +5980,37 @@ function foldBuilderExpressions(
         ctx,
       );
     }
+    // A [string] cast, a $(...) subexpression and a
+    // .ToString() suffix name the string form of the builder
+    // or variable they wrap, in every position.
+    const cast = trimmed.match(
+      /^\[\s*(?:system\.)?string\s*\]\s*(?!::)([\s\S]+)$/i,
+    );
+    if (cast?.[1]) {
+      return (
+        evaluateInner(cast[1]) ??
+        strictLiteralExpr(cast[1], psVars, state.vars, workdir)
+      );
+    }
+    const subExpr = trimmed.match(/^\$\(([\s\S]*)\)$/);
+    if (
+      subExpr?.[1] !== undefined &&
+      balancedParenEnd(trimmed.slice(1)) === trimmed.length - 1
+    ) {
+      return (
+        evaluateInner(subExpr[1]) ??
+        strictLiteralExpr(subExpr[1], psVars, state.vars, workdir) ??
+        deriveBuilderExpression(subExpr[1], psVars, state.vars, workdir)
+      );
+    }
+    if (/\.\s*tostring\s*\(\s*\)$/i.test(trimmed)) {
+      const base = trimmed.replace(/\.\s*tostring\s*\(\s*\)$/i, "");
+      const value =
+        evaluateInner(base) ??
+        strictLiteralExpr(trimmed, psVars, state.vars, workdir) ??
+        deriveBuilderExpression(trimmed, psVars, state.vars, workdir);
+      if (value !== undefined) return value;
+    }
     const call = trimmed.match(
       /^(?:[&.]\s*)?([A-Za-z][A-Za-z0-9_-]*)([\s\S]*)$/,
     );
@@ -5634,8 +6023,28 @@ function foldBuilderExpressions(
         ctx,
       );
     }
-    if (BUILDER_BARE_RE.test(trimmed)) {
+    if (
+      BUILDER_BARE_RE.test(trimmed) ||
+      (BUILDER_GATE_RE.test(trimmed) &&
+        (!trimmed.startsWith("(") ||
+          splitParenMember(trimmed)?.end === trimmed.length)) ||
+      /^\$(?:\{pwd\}?|pwd\b)/i.test(trimmed)
+    ) {
       return deriveBuilderExpression(trimmed, psVars, state.vars, workdir);
+    }
+    if (trimmed.startsWith("(")) {
+      // A parenthesized builder with a member chain, one
+      // level in: ((Get-Variable a).Value.ToString()),
+      // ((gl).Path). A builder that cannot be derived is
+      // opaque; any other parenthesized expression is left
+      // for the concatenation handling downstream.
+      const derived =
+        deriveBuilderExpression(trimmed, psVars, state.vars, workdir) ??
+        strictLiteralExpr(trimmed, psVars, state.vars, workdir);
+      if (derived !== null) return derived;
+      return new RegExp("\\b(?:" + BUILDER_VERBS + ")\\b", "i").test(trimmed)
+        ? null
+        : undefined;
     }
     return undefined;
   };
@@ -5679,16 +6088,26 @@ function foldBuilderExpressions(
       let copied = '"';
       while (j < segment.length && segment[j] !== '"') {
         if (segment.startsWith("$(", j)) {
-          const group = splitParenMember(segment.slice(j + 1));
-          if (group && group.member === null) {
-            const value = evaluateInner(group.core);
-            if (value !== undefined) {
-              if (value === null) opaque = true;
-              else copied += value;
-              j += 1 + group.end;
-              continue;
+          const end = balancedParenEnd(segment.slice(j + 1));
+          if (end > 0) {
+            const expr = segment.slice(j + 2, j + 1 + end - 1);
+            const value =
+              evaluateInner(expr) ??
+              strictLiteralExpr(expr, psVars, state.vars, workdir) ??
+              deriveBuilderExpression(expr, psVars, state.vars, workdir);
+            if (value === null || value === undefined) {
+              // A subexpression that cannot be derived may
+              // name any file; it blocks a safe verdict in a
+              // segment touching the patch state.
+              opaque = true;
+              copied += segment.slice(j, j + 1 + end);
+            } else {
+              copied += value;
             }
+            j += 1 + end;
+            continue;
           }
+          opaque = true;
         }
         copied += segment[j] ?? "";
         j += 1;
@@ -5701,7 +6120,9 @@ function foldBuilderExpressions(
     if (ch === "$" && /^\$(?:\{pwd\}|pwd\b)/i.test(segment.slice(i))) {
       const pwdMatch = segment
         .slice(i)
-        .match(/^\$(?:\{pwd\}|pwd)(?:\s*\.\s*(?:path|providerpath))?/i);
+        .match(
+          /^\$(?:\{pwd\}|pwd)(?:\s*\.\s*(?:(?:path|providerpath)(?:\s*\.\s*tostring\s*\(\s*\))?|tostring\s*\(\s*\)))?/i,
+        );
       if (pwdMatch) {
         if (workdir) out += quoteLiteral(workdir);
         else {
@@ -5710,6 +6131,30 @@ function foldBuilderExpressions(
         }
         i += pwdMatch[0].length;
         continue;
+      }
+    }
+    if (segment.startsWith("$(", i)) {
+      const end = balancedParenEnd(segment.slice(i + 1));
+      if (end > 0) {
+        const expr = segment.slice(i + 2, i + 1 + end - 1);
+        const value =
+          evaluateInner(expr) ??
+          strictLiteralExpr(expr, psVars, state.vars, workdir) ??
+          deriveBuilderExpression(expr, psVars, state.vars, workdir);
+        if (value !== null && value !== undefined) {
+          out += quoteLiteral(value);
+          i += 1 + end;
+          continue;
+        }
+        if (
+          new RegExp("\\b(?:" + BUILDER_VERBS + ")\\b", "i").test(expr) ||
+          /\$[A-Za-z_]/.test(expr)
+        ) {
+          opaque = true;
+          out += segment.slice(i, i + 1 + end);
+          i += 1 + end;
+          continue;
+        }
       }
     }
     if (ch === "(") {

@@ -2233,3 +2233,103 @@ test("args index, interpolation and builder aliases derive or block safe", () =>
     );
   }
 });
+
+test("subexpression builders, cast/ToString and relative cd derive or block safe", () => {
+  const sc =
+    "FROM mcr.microsoft.com/windows/servercore/iis:windowsservercore-ltsc2022\n";
+  const bound = "COPY KB5137287.msu C:\\app\\update.msu\n";
+  const install = "RUN wusa.exe C:\\app\\update.msu /quiet\n";
+  const ps = (inner) => `RUN powershell -Command "${inner}"\n`;
+  for (const run of [
+    // A builder in a subexpression inside a double-quoted
+    // string interpolates the value it returns, like the
+    // concatenation form, for every builder.
+    ps('function zap { ri \\"$($args[0])\\" }; zap C:\\app\\update.msu'),
+    ps('ri \\"$((Get-Content env:SystemDrive))\\app\\update.msu\\"'),
+    ps(
+      '$a=$env:SystemDrive; ri \\"$((Get-Variable a).Value)\\app\\update.msu\\"',
+    ),
+    "WORKDIR C:\\app\n" + ps('ri \\"$((gl).Path)\\update.msu\\"'),
+    ps("ri \\\"$(Resolve-Path 'C:\\app\\update.msu')\\\""),
+    ps("ri \\\"$(rvpa 'C:\\app\\update.msu')\\\""),
+    ps('ri \\"$((Get-Item env:SystemDrive).Value)\\app\\update.msu\\"'),
+    ps('ri \\"$((gc env:SystemDrive))\\app\\update.msu\\"'),
+    ps('$a=$env:SystemDrive; ri \\"$((gv a).Value)\\app\\update.msu\\"'),
+    "WORKDIR C:\\app\n" + ps('ri \\"$((pwd).Path)\\update.msu\\"'),
+    ps('ri \\"$([string](gc env:SystemDrive))\\app\\update.msu\\"'),
+    ps(
+      '$a=$env:SystemDrive; ri \\"$((Get-Variable a).Value.ToString())\\app\\update.msu\\"',
+    ),
+    ps('function zap { param($p) ri \\"$($p)\\" }; zap C:\\app\\update.msu'),
+    ps(
+      'function zap { param($p) ri \\"$($p.ToString())\\" }; zap C:\\app\\update.msu',
+    ),
+    ps('ri \\"$((Get-Content env:Whatever))\\app\\update.msu\\"'),
+    ps('ri \\"$((Get-Variable zz).Value)\\app\\update.msu\\"'),
+    ps('ri \\"$((gl).Path)\\update.msu\\"'),
+    ps('$b=\\"$((Get-Content env:SystemDrive))\\app\\update.msu\\"; ri $b'),
+    // A [string] cast and a .ToString() suffix name the same
+    // string form on every builder, prefix and bound argument.
+    ps("function zap { ri $args[0].ToString() }; zap C:\\app\\update.msu"),
+    ps("$a='C:'; ri ((Get-Variable a).Value.ToString() + '\\app\\update.msu')"),
+    ps("ri ([string](gc env:SystemDrive) + '\\app\\update.msu')"),
+    ps("$a='C:'; ri ([string]$a + '\\app\\update.msu')"),
+    ps("$a='C:'; ri ($a.ToString() + '\\app\\update.msu')"),
+    ps("function zap { param($p) ri $p.ToString() }; zap C:\\app\\update.msu"),
+    ps("function zap { param($p) ri ([string]$p) }; zap C:\\app\\update.msu"),
+    ps("function zap { ri ([string]$args[0]) }; zap C:\\app\\update.msu"),
+    ps("$a='C:'; ri ([string](Get-Variable a).Value + '\\app\\update.msu')"),
+    ps("ri ((gc env:SystemDrive).ToString() + '\\app\\update.msu')"),
+    "WORKDIR C:\\app\n" + ps("ri ((gl).Path.ToString() + '\\update.msu')"),
+    "WORKDIR C:\\app\n" + ps("ri ([string](gl).Path + '\\update.msu')"),
+    "WORKDIR C:\\app\n" + ps("ri ($PWD.Path.ToString() + '\\update.msu')"),
+    ps("ri ([string](Resolve-Path 'C:\\app\\update.msu'))"),
+    ps("ri ((Resolve-Path 'C:\\app\\update.msu').Path.ToString())"),
+    ps("$a='C:'; $b=[string]$a + '\\app\\update.msu'; ri $b"),
+    // A relative cd/Set-Location target resolves against the
+    // current location, including a root WORKDIR.
+    "WORKDIR C:\\\n" + ps("cd app; ri ((gl).Path + '\\update.msu')"),
+    "WORKDIR C:\\\n" + ps("cd app; ri update.msu"),
+    "WORKDIR C:\\\n" +
+      ps("Set-Location app; ri ((Get-Location).Path + '\\update.msu')"),
+    "WORKDIR C:\\\n" + ps("cd .\\app; ri ((gl).Path + '\\update.msu')"),
+    "WORKDIR C:\\\n" + ps("sl app; ri ((gl).Path + '\\update.msu')"),
+    "WORKDIR C:\\\n" + ps("chdir app; ri update.msu"),
+    "WORKDIR C:\\\n" + ps("pushd app; ri ((gl).Path + '\\update.msu')"),
+    "WORKDIR C:\\\n" + ps("Set-Location -LiteralPath app; ri update.msu"),
+    "WORKDIR C:\\\n" + ps("cd app; cd ..; ri app\\update.msu"),
+    "WORKDIR C:\\other\n" + ps("cd ..\\app; ri update.msu"),
+    "WORKDIR C:\\\n" + ps("ri app\\update.msu"),
+  ]) {
+    const df = sc + bound + run + install;
+    assert.deepEqual(dockerfileKbInstalls(df), [], run);
+    assert.equal(judgeDockerfile(df).verdict, "AT-RISK", run);
+  }
+  // Controls: the same forms elsewhere keep the bound file
+  // proven, and a read-only subexpression writes nothing.
+  for (const run of [
+    ps('function zap { ri \\"$($args[0])\\" }; zap C:\\other\\x.msu'),
+    ps('ri \\"$((Get-Content env:SystemDrive))\\other\\x.msu\\"'),
+    ps('$a=$env:SystemDrive; ri \\"$((Get-Variable a).Value)\\other\\x.msu\\"'),
+    "WORKDIR C:\\other\n" + ps('ri \\"$((gl).Path)\\x.msu\\"'),
+    ps("function zap { ri $args[0].ToString() }; zap C:\\other\\x.msu"),
+    ps("$a='C:'; ri ((Get-Variable a).Value.ToString() + '\\other\\x.msu')"),
+    ps("ri ([string](gc env:SystemDrive) + '\\other\\x.msu')"),
+    ps("$a='C:'; ri ([string]$a + '\\other\\x.msu')"),
+    ps("$a='C:'; ri ($a.ToString() + '\\other\\x.msu')"),
+    "WORKDIR C:\\\n" + ps("cd other; ri ((gl).Path + '\\x.msu')"),
+    "WORKDIR C:\\\n" + ps("cd other; ri x.msu"),
+    "WORKDIR C:\\\n" + ps("cd app; ri x.msu"),
+    "WORKDIR C:\\other\n" +
+      ps("pushd ..\\app; popd; ri ((gl).Path + '\\x.msu')"),
+    ps(
+      '[IO.File]::Exists(\\"$((Get-Content env:Whatever))\\app\\update.msu\\")',
+    ),
+  ]) {
+    assert.deepEqual(
+      dockerfileKbInstalls(sc + bound + run + install),
+      ["KB5137287"],
+      run,
+    );
+  }
+});

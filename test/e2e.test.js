@@ -1126,3 +1126,68 @@ test("args index, interpolation and builder alias traps exit 1", () => {
     assert.equal(JSON.parse(r.stdout).overall, "PATCHED", name);
   }
 });
+
+test("subexpression, cast/ToString and relative cd traps exit 1", () => {
+  const sc =
+    "FROM mcr.microsoft.com/windows/servercore/iis:windowsservercore-ltsc2022\n";
+  const bound = "COPY KB5137287.msu C:\\app\\update.msu\n";
+  const install = "RUN wusa.exe C:\\app\\update.msu /quiet\n";
+  const ps = (inner) => `RUN powershell -Command "${inner}"\n`;
+  const cases = {
+    "subexpression args": ps(
+      'function zap { ri \\"$($args[0])\\" }; zap C:\\app\\update.msu',
+    ),
+    "subexpression Get-Content env": ps(
+      'ri \\"$((Get-Content env:SystemDrive))\\app\\update.msu\\"',
+    ),
+    "subexpression Get-Variable": ps(
+      '$a=$env:SystemDrive; ri \\"$((Get-Variable a).Value)\\app\\update.msu\\"',
+    ),
+    "subexpression gl WORKDIR":
+      "WORKDIR C:\\app\n" + ps('ri \\"$((gl).Path)\\update.msu\\"'),
+    "ToString args": ps(
+      "function zap { ri $args[0].ToString() }; zap C:\\app\\update.msu",
+    ),
+    "ToString Get-Variable value": ps(
+      "$a='C:'; ri ((Get-Variable a).Value.ToString() + '\\app\\update.msu')",
+    ),
+    "cast gc env": ps(
+      "ri ([string](gc env:SystemDrive) + '\\app\\update.msu')",
+    ),
+    "cast prefix": ps("$a='C:'; ri ([string]$a + '\\app\\update.msu')"),
+    "cd relative gl":
+      "WORKDIR C:\\\n" + ps("cd app; ri ((gl).Path + '\\update.msu')"),
+    "cd relative plain": "WORKDIR C:\\\n" + ps("cd app; ri update.msu"),
+    "Set-Location relative":
+      "WORKDIR C:\\\n" +
+      ps("Set-Location app; ri ((Get-Location).Path + '\\update.msu')"),
+    "cd dot relative":
+      "WORKDIR C:\\\n" + ps("cd .\\app; ri ((gl).Path + '\\update.msu')"),
+  };
+  for (const [name, line] of Object.entries(cases)) {
+    const dir = tempTree({ Dockerfile: sc + bound + line + install });
+    const r = run(["scan", dir, "--json"]);
+    assert.equal(r.code, 1, name);
+    assert.equal(JSON.parse(r.stdout).overall, "AT-RISK", name);
+  }
+  const controls = {
+    "subexpression args elsewhere": ps(
+      'function zap { ri \\"$($args[0])\\" }; zap C:\\other\\x.msu',
+    ),
+    "subexpression Get-Content elsewhere": ps(
+      'ri \\"$((Get-Content env:SystemDrive))\\other\\x.msu\\"',
+    ),
+    "ToString args elsewhere": ps(
+      "function zap { ri $args[0].ToString() }; zap C:\\other\\x.msu",
+    ),
+    "cast prefix elsewhere": ps("$a='C:'; ri ([string]$a + '\\other\\x.msu')"),
+    "cd relative elsewhere":
+      "WORKDIR C:\\\n" + ps("cd other; ri ((gl).Path + '\\x.msu')"),
+  };
+  for (const [name, line] of Object.entries(controls)) {
+    const dir = tempTree({ Dockerfile: sc + bound + line + install });
+    const r = run(["scan", dir, "--json"]);
+    assert.equal(r.code, 0, name);
+    assert.equal(JSON.parse(r.stdout).overall, "PATCHED", name);
+  }
+});
