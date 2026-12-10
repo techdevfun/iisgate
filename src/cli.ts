@@ -85,9 +85,9 @@ function explainData(): Record<string, unknown> {
       "AT-RISK":
         "Affected or unproven state that is not called safe: C#-only pages, pending reboot, ambiguous build, no-fixed-tag image.",
       PATCHED:
-        "Positive evidence only: fixed KB for the OS+framework combo, fixed file build, fixed container tag, or a Dockerfile RUN in the final stage that installs a known KB for this CVE. Echoes, uninstalls, wrong KB numbers and KB installs in earlier build stages never count.",
+        "Positive evidence only: fixed KB for the OS+framework combo, fixed file build, fixed container tag, or a Dockerfile RUN in the final stage that net-installs the exact KB for the combo derivable from the tag. Echoes, wrong or wrong-combo KB numbers, KB installs in earlier build stages, install-then-uninstall in the shipped stage, and overwritten package files never count.",
       "NOT-AFFECTED":
-        "Positive evidence of Core-only stack with no classic artifacts.",
+        "Positive evidence of Core-only stack with no classic artifacts. A Core base image that installs classic features is AT-RISK, not NOT-AFFECTED.",
       UNKNOWN: "Insufficient evidence. Absence of evidence is never PATCHED.",
     },
     fixedBuilds: {
@@ -105,7 +105,7 @@ function explainData(): Record<string, unknown> {
     kbTableScope:
       "Windows Server rows verified 2026-12-10. Client rows exist in the Microsoft guide and are not reproduced here.",
     containers:
-      "dotnet/framework/aspnet tags dated 20261208 or later are fixed only for 4.8 (ltsc2016/ltsc2019) and 4.8.1 (ltsc2022/ltsc2025). 3.5/4.6.2/4.7.x and 4.8-on-ltsc2022 have no fixed tag. windows/servercore and servercore/iis do not include the fix at any date.",
+      "dotnet/framework/aspnet tags dated 20261208 or later are fixed only for 4.8 (ltsc2016/ltsc2019) and 4.8.1 (ltsc2022/ltsc2025). 3.5/4.6.2/4.7.x and 4.8-on-ltsc2022 have no fixed tag. windows/servercore and servercore/iis do not include the fix at any date. A Dockerfile KB install is checked against the exact OS/framework combo derivable from the tag, net of any later uninstall or package overwrite in the shipped stage.",
     huntChecklist: HUNT_CHECKLIST,
     honestLimits: HONEST_LIMITS,
     sources: [

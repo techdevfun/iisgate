@@ -469,3 +469,204 @@ test("EXAMPLE-HOST evidence is UNKNOWN, never PATCHED", () => {
   );
   assert.equal(f.verdict, "UNKNOWN");
 });
+
+test("install then uninstall in the same stage negates the KB", () => {
+  const base =
+    "FROM mcr.microsoft.com/windows/servercore/iis:windowsservercore-ltsc2022\n";
+  for (const df of [
+    base +
+      "RUN wusa.exe C:\\KB5137287.msu /quiet && wusa.exe /uninstall C:\\KB5137287.msu\n",
+    base +
+      "RUN wusa.exe C:\\KB5137287.msu /quiet\nRUN dism /online /remove-package /packagepath:C:\\KB5137287.cab\n",
+    base +
+      "RUN wusa.exe C:\\KB5137287.msu /quiet\nRUN Remove-WindowsPackage -PackageName Package_for_KB5137287 -Online\n",
+  ]) {
+    assert.deepEqual(dockerfileKbInstalls(df), [], df);
+  }
+});
+
+test("uninstall in a final stage negates an inherited alias install", () => {
+  const df = [
+    "FROM mcr.microsoft.com/windows/servercore/iis:windowsservercore-ltsc2022 AS base",
+    "RUN wusa.exe C:\\KB5137287.msu /quiet /norestart",
+    "FROM base",
+    "RUN wusa.exe /uninstall /kb:5137287",
+    "",
+  ].join("\n");
+  assert.deepEqual(dockerfileKbInstalls(df), []);
+});
+
+test("reinstall after uninstall is net-installed again", () => {
+  const df =
+    "FROM example/base:1\nRUN wusa.exe C:\\KB5137287.msu /quiet && wusa.exe /uninstall C:\\KB5137287.msu && wusa.exe C:\\KB5137287.msu /quiet\n";
+  assert.deepEqual(dockerfileKbInstalls(df), ["KB5137287"]);
+});
+
+test("uninstalling a different KB or echoing an uninstall keeps the install", () => {
+  const base = "FROM example/base:1\n";
+  assert.deepEqual(
+    dockerfileKbInstalls(
+      base +
+        "RUN wusa.exe C:\\KB5137287.msu /quiet && wusa.exe /uninstall C:\\KB5137284.msu\n",
+    ),
+    ["KB5137287"],
+  );
+  assert.deepEqual(
+    dockerfileKbInstalls(
+      base +
+        "RUN wusa.exe C:\\KB5137287.msu /quiet && echo wusa /uninstall KB5137287\n",
+    ),
+    ["KB5137287"],
+  );
+});
+
+test("overwriting a bound package file deletes its KB binding", () => {
+  const base =
+    "FROM mcr.microsoft.com/windows/servercore/iis:windowsservercore-ltsc2022\n";
+  for (const df of [
+    base +
+      "COPY KB5137287.msu C:\\update.msu\nCOPY evil.msu C:\\update.msu\nRUN wusa.exe C:\\update.msu /quiet\n",
+    base +
+      "RUN Invoke-WebRequest https://example.invalid/KB5137287.msu -OutFile C:\\update.msu\nRUN Invoke-WebRequest https://example.invalid/evil.msu -OutFile C:\\update.msu\nRUN wusa.exe C:\\update.msu /quiet\n",
+    base +
+      "COPY KB5137287.msu C:\\update.msu\nRUN Copy-Item C:\\evil.msu C:\\update.msu -Force\nRUN wusa.exe C:\\update.msu /quiet\n",
+  ]) {
+    assert.deepEqual(dockerfileKbInstalls(df), [], df);
+  }
+});
+
+test("same-KB overwrite and install-before-overwrite still count", () => {
+  const base = "FROM example/base:1\n";
+  assert.deepEqual(
+    dockerfileKbInstalls(
+      base +
+        "COPY KB5137287.msu C:\\update.msu\nCOPY KB5137287.msu C:\\update.msu\nRUN wusa.exe C:\\update.msu /quiet\n",
+    ),
+    ["KB5137287"],
+  );
+  assert.deepEqual(
+    dockerfileKbInstalls(
+      base +
+        "COPY KB5137287.msu C:\\update.msu\nRUN wusa.exe C:\\update.msu /quiet\nCOPY evil.msu C:\\update.msu\n",
+    ),
+    ["KB5137287"],
+  );
+});
+
+test("package binding is tied to the exact file path", () => {
+  const df =
+    "FROM example/base:1\nCOPY KB5137287.msu C:\\a\\update.msu\nRUN wusa.exe C:\\b\\update.msu /quiet\n";
+  assert.deepEqual(dockerfileKbInstalls(df), []);
+});
+
+test("core image plus classic feature is AT-RISK, not NOT-AFFECTED", () => {
+  const img = "mcr.microsoft.com/dotnet/aspnet:8.0-windowsservercore-ltsc2022";
+  assert.equal(
+    judgeImage(img, [], [], { installsClassic: true }).verdict,
+    "AT-RISK",
+  );
+  assert.equal(
+    judgeImage(img, ["KB5137287"], [], { installsClassic: true }).verdict,
+    "PATCHED",
+  );
+  assert.equal(
+    judgeImage(img, ["KB5137282"], [], { installsClassic: true }).verdict,
+    "AT-RISK",
+  );
+  assert.equal(judgeImage(img, []).verdict, "NOT-AFFECTED");
+});
+
+test("known KB for the wrong OS/framework combo does not patch", () => {
+  const aspnet35 = judgeImage(
+    "mcr.microsoft.com/dotnet/framework/aspnet:3.5-windowsservercore-ltsc2019",
+    ["KB5137282"],
+  );
+  assert.equal(aspnet35.verdict, "AT-RISK");
+  assert.match(aspnet35.reason, /not for \.NET Framework 3\.5/);
+  assert.match(aspnet35.action, /KB5137290/);
+  const servercore2019 = judgeImage(
+    "mcr.microsoft.com/windows/servercore/iis:windowsservercore-ltsc2019",
+    ["KB5137287"],
+  );
+  assert.equal(servercore2019.verdict, "AT-RISK");
+  assert.match(servercore2019.action, /KB5137289/);
+  const wrong481 = judgeImage(
+    "mcr.microsoft.com/dotnet/framework/aspnet:4.8.1-windowsservercore-ltsc2022",
+    ["KB5137287"],
+  );
+  assert.equal(wrong481.verdict, "AT-RISK");
+  assert.match(wrong481.action, /KB5137284/);
+  assert.equal(
+    judgeImage(
+      "mcr.microsoft.com/dotnet/framework/aspnet:4.8.1-windowsservercore-ltsc2022",
+      ["KB5137284"],
+    ).verdict,
+    "PATCHED",
+  );
+});
+
+test("fake fixed-tag date does not patch", () => {
+  const j = judgeImage(
+    "mcr.microsoft.com/dotnet/framework/aspnet:4.8.1-windowsservercore-ltsc2022-99999999",
+    [],
+  );
+  assert.equal(j.verdict, "AT-RISK");
+});
+
+test("frameworkReleaseDword as a string blocks PATCHED", () => {
+  const f = judgeEvidence(
+    {
+      ...baseEvidence,
+      frameworkReleaseDword: "528040",
+      installedKBs: ["KB5137287"],
+      systemWebFileBuild: "4.8.1000.0",
+      systemWeb35FileBuild: "2.0.50727.9192",
+    },
+    "evidence.json",
+  );
+  assert.equal(f.verdict, "AT-RISK");
+  assert.match(f.reason, /frameworkReleaseDword is "528040"/);
+});
+
+test("appPools as a string blocks PATCHED", () => {
+  const f = judgeEvidence(
+    {
+      ...baseEvidence,
+      dotNet35Installed: false,
+      installedKBs: ["KB5137287"],
+      appPools: "v2.0",
+    },
+    "evidence.json",
+  );
+  assert.equal(f.verdict, "AT-RISK");
+  assert.match(f.reason, /appPools is not an array/);
+});
+
+test("installedKBs free text mentioning a KB does not patch", () => {
+  const f = judgeEvidence(
+    {
+      ...baseEvidence,
+      installedKBs: ["see KB5137287 note"],
+      systemWebFileBuild: "4.8.1000.0",
+      systemWeb35FileBuild: "2.0.50727.8000",
+    },
+    "evidence.json",
+  );
+  assert.equal(f.verdict, "AT-RISK");
+  assert.match(f.reason, /not a bare KB id/);
+});
+
+test("garbage, pre-patch and future collectedAt block PATCHED", () => {
+  for (const collectedAt of [
+    "not-a-date",
+    "2020-01-01T00:00:00.000Z",
+    "2999-01-01T00:00:00.000Z",
+    "",
+  ]) {
+    const f = judgeEvidence(
+      { ...baseEvidence, installedKBs: ["KB5137287"], collectedAt },
+      "evidence.json",
+    );
+    assert.equal(f.verdict, "AT-RISK", collectedAt);
+  }
+});

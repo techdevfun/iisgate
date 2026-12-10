@@ -26,7 +26,9 @@ export interface ScanResult {
   artifactsSeen: number;
 }
 
-const SKIP_DIRS = new Set(["node_modules", ".git", "dist", "bin", "obj"]);
+// bin/obj are scanned: a classic page hiding in build output is still
+// a classic artifact, so skipping those dirs would be false-SAFE.
+const SKIP_DIRS = new Set(["node_modules", ".git", "dist"]);
 const PAGE_EXTS = [".aspx", ".ascx", ".asax", ".ashx"];
 const AFFECTED_4X = ["4.6.2", "4.7", "4.7.1", "4.7.2", "4.8", "4.8.1"];
 
@@ -73,10 +75,12 @@ export interface ImageJudgment {
 }
 
 const INSTALL_VERB =
-  /\b(wusa(\.exe)?|dism(\.exe)?\b[^&|;]*\/add-package|add-windowspackage|start-process)\b/i;
+  /\b(wusa(\.exe)?|dism(\.exe)?\b[^&|;]*\/add-package|add-windowspackage|install-windowsupdate|start-process)\b/i;
 const ECHO_TOKEN = /\b(echo|write-host|write-output|printf)\b/i;
 const UNINSTALL_TOKEN =
-  /(\buninstall\b|\/uninstall\b|\/remove-package\b|remove-windowspackage|\bmsiexec(\.exe)?\s+\/x\b)/i;
+  /(\bwusa(\.exe)?\b[^&|;]*\/uninstall\b|\bdism(\.exe)?\b[^&|;]*\/remove-package\b|remove-windowspackage)/i;
+const CLASSIC_TOKEN =
+  /Web-Asp-Net|IIS-ASPNET|aspnet_regiis|System\.Web|NET-Framework-45-ASPNET|AspNet45/i;
 
 export interface DockerfileStage {
   image: string;
@@ -84,11 +88,22 @@ export interface DockerfileStage {
   effectiveImage: string;
   line: number;
   alias: string | null;
-  /** Known CVE KBs actually installed by RUN lines in this stage. */
+  /** Known CVE KBs net-installed in this stage (install minus uninstall). */
   kbInstalls: string[];
-  /** KBs actually installed that are not known CVE KBs. */
+  /** KBs net-installed that are not known CVE KBs. */
   unrecognizedKbs: string[];
   installsClassic: boolean;
+  /** Known KBs that were installed and then removed in this stage. */
+  negatedKbs: string[];
+  /** KBs whose downloaded/copied package file was later overwritten. */
+  overwrittenKbs: string[];
+}
+
+interface StageState {
+  stage: DockerfileStage;
+  /** Normalized package-file path -> KB id that file currently carries. */
+  fileKbs: Map<string, string>;
+  workdir: string;
 }
 
 function logicalLines(content: string): Array<{ text: string; line: number }> {
@@ -146,88 +161,402 @@ function splitCommands(body: string): string[] {
   return parts.map((p) => p.trim()).filter((p) => p !== "");
 }
 
+function stripQuotes(token: string): string {
+  return token.replace(/^["']+|["']+$/g, "");
+}
+
 function baseName(path: string): string {
-  return (path.split(/[\\/]/).pop() ?? path).toLowerCase();
+  const clean = stripQuotes(path).split(/[?#]/)[0] ?? path;
+  return (clean.split(/[\\/]/).pop() ?? clean).toLowerCase();
+}
+
+/** Whitespace tokenize respecting single/double quotes. */
+function tokenize(body: string): string[] {
+  const tokens: string[] = [];
+  let current = "";
+  let quote: string | null = null;
+  for (const ch of body) {
+    if (quote) {
+      if (ch === quote) quote = null;
+      else current += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (current !== "") tokens.push(current);
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  if (current !== "") tokens.push(current);
+  return tokens;
 }
 
 /**
- * If a command downloads a KB package to a named file, remember which
- * file carries which KB, so a later install of that exact file counts.
- * A download on its own never counts as an install.
+ * Normalize a package path for binding identity. A binding is tied to
+ * the exact file path: installing a same-named file in another
+ * directory is a different file and proves nothing.
  */
-function recordDownload(segment: string, fileKbs: Map<string, string>): void {
-  const kb = segment.match(/\bKB(\d{7})\b/i);
-  if (!kb?.[1]) return;
-  const out = segment.match(
-    /(?:-outfile|--output|-o|>\s*)\s*["']?([^\s"';]+)/i,
+function normalizePath(raw: string, workdir: string): string {
+  let path = stripQuotes(raw.trim()).replace(/;$/, "").replace(/\\/g, "/");
+  path = path.toLowerCase();
+  const isAbsolute = /^[a-z]:\//.test(path) || path.startsWith("/");
+  if (!isAbsolute && workdir !== "") {
+    path = workdir.replace(/\/$/, "") + "/" + path;
+  }
+  const prefixMatch = path.match(/^([a-z]:\/|\/)/);
+  const prefix = prefixMatch?.[1] ?? "";
+  const rest = path.slice(prefix.length);
+  const segments: string[] = [];
+  for (const seg of rest.split("/")) {
+    if (seg === "" || seg === ".") continue;
+    if (seg === "..") segments.pop();
+    else segments.push(seg);
+  }
+  return prefix + segments.join("/");
+}
+
+function recordOverwritten(state: StageState, kb: string): void {
+  if (!state.stage.overwrittenKbs.includes(kb)) {
+    state.stage.overwrittenKbs.push(kb);
+  }
+}
+
+/**
+ * Set or clear the KB binding of a package file. Writing a file whose
+ * new content carries no (or a different) KB deletes the old binding:
+ * only a file still bound at install time counts.
+ */
+function setBinding(
+  state: StageState,
+  targetRaw: string,
+  kb: string | null,
+): void {
+  const target = stripQuotes(targetRaw.trim());
+  if (target === "" || /^\$null$/i.test(target) || target === "/dev/null") {
+    return;
+  }
+  if (/[*?]/.test(target)) {
+    for (const [key, bound] of [...state.fileKbs]) {
+      recordOverwritten(state, bound);
+      state.fileKbs.delete(key);
+    }
+    return;
+  }
+  const key = normalizePath(target, state.workdir);
+  const previous = state.fileKbs.get(key);
+  if (kb) {
+    state.fileKbs.set(key, kb);
+  } else {
+    if (previous) recordOverwritten(state, previous);
+    state.fileKbs.delete(key);
+  }
+}
+
+function lookupBinding(state: StageState, fileRaw: string): string | undefined {
+  return state.fileKbs.get(normalizePath(fileRaw, state.workdir));
+}
+
+function kbInText(text: string): string | null {
+  const m = text.match(/\bKB(\d{7})\b/i);
+  return m?.[1] ? "KB" + m[1] : null;
+}
+
+function addInstall(state: StageState, kb: string): void {
+  const list = KNOWN_CVE_KBS.has(kb)
+    ? state.stage.kbInstalls
+    : state.stage.unrecognizedKbs;
+  if (!list.includes(kb)) list.push(kb);
+  // A reinstall after an uninstall is net-installed again.
+  state.stage.negatedKbs = state.stage.negatedKbs.filter((k) => k !== kb);
+}
+
+function removeInstall(state: StageState, kb: string): void {
+  const wasInstalled =
+    state.stage.kbInstalls.includes(kb) ||
+    state.stage.unrecognizedKbs.includes(kb);
+  state.stage.kbInstalls = state.stage.kbInstalls.filter((k) => k !== kb);
+  state.stage.unrecognizedKbs = state.stage.unrecognizedKbs.filter(
+    (k) => k !== kb,
   );
-  if (out?.[1]) fileKbs.set(baseName(out[1]), "KB" + kb[1]);
-}
-
-/**
- * KB ids one command segment actually installs. The install verb must
- * be bound to the KB in the same command: an echo, a mention after
- * `&& echo`, an uninstall, or a KB named only in another command
- * (other than a download of the exact file being installed) never
- * counts. msiexec is not an install verb here: KB updates ship as
- * .msu/.cab packages, so an msiexec line proves nothing about a KB.
- */
-function segmentInstalledKbs(
-  segment: string,
-  fileKbs: Map<string, string>,
-): string[] {
-  // Everything from an echo-style token or a comment marker onward is
-  // narration, not installation; cut it before looking for a verb.
-  let effective = segment;
-  const echoAt = effective.search(ECHO_TOKEN);
-  if (echoAt >= 0) effective = effective.slice(0, echoAt);
-  const commentAt = effective.search(/\s#/);
-  if (commentAt >= 0) effective = effective.slice(0, commentAt);
-  if (UNINSTALL_TOKEN.test(effective)) return [];
-  const verb = effective.match(INSTALL_VERB);
-  if (!verb || verb.index === undefined) return [];
-  if (/^start-process$/i.test(verb[0])) {
-    // Start-Process only counts when it launches wusa or a KB package.
-    if (
-      !/\bwusa(\.exe)?\b/i.test(effective) &&
-      !/\.(msu|cab)\b/i.test(effective)
-    ) {
-      return [];
+  if (wasInstalled && KNOWN_CVE_KBS.has(kb)) {
+    if (!state.stage.negatedKbs.includes(kb)) {
+      state.stage.negatedKbs.push(kb);
     }
   }
-  const afterVerb = effective.slice(verb.index);
+}
+
+/** Package-file references (.msu/.cab) mentioned in a command. */
+function packageFilesIn(text: string): string[] {
+  return [...text.matchAll(/[^\s"';]+\.(?:msu|cab)\b/gi)].map((m) => m[0]);
+}
+
+/**
+ * If a segment writes a file (download, copy/move, delete, content
+ * write, redirection), update bindings accordingly and report whether
+ * the segment was fully handled as a write. Overwriting a bound file
+ * with content that carries no KB deletes its binding.
+ */
+function processFileWrite(state: StageState, segment: string): boolean {
+  const lower = segment.toLowerCase();
+
+  // Redirection writes the target file, whatever the producer was.
+  const redirect = segment.match(/(?:^|\s)>>?\s*["']?([^\s"';|&]+)/);
+  const isEcho = ECHO_TOKEN.test(segment);
+
+  const downloadVerb =
+    /\b(invoke-webrequest|invoke-restmethod|iwr|curl(\.exe)?|wget(\.exe)?|start-bitstransfer|bitsadmin|certutil(\.exe)?)\b/i;
+  if (downloadVerb.test(segment)) {
+    let target: string | null = null;
+    const outFlag = segment.match(
+      /(?:-outfile|--output(?:=|\s+)|-destination|-o|-O)\s*["']?([^\s"';]+)/i,
+    );
+    if (outFlag?.[1] && !/^https?:/i.test(outFlag[1])) {
+      target = outFlag[1];
+    } else if (/\bcurl(\.exe)?\b[^&|;]*\s-O\b/i.test(segment)) {
+      const url = segment.match(/https?:\/\/[^\s"';]+/i)?.[0];
+      if (url) target = baseName(url);
+    } else if (/\bwget(\.exe)?\b/i.test(segment)) {
+      const url = segment.match(/https?:\/\/[^\s"';]+/i)?.[0];
+      if (url) target = baseName(url);
+    } else if (/certutil|bitsadmin/i.test(segment)) {
+      const tokens = tokenize(segment).filter((t) => !t.startsWith("-"));
+      const last = tokens[tokens.length - 1];
+      if (last && !/^https?:/i.test(last) && /\.(msu|cab)$/i.test(last)) {
+        target = last;
+      }
+    }
+    if (!target && redirect?.[1]) target = redirect[1];
+    if (target) {
+      // The KB must come from the source (URL/path), not the target name.
+      const sourcePart = segment.replace(target, "");
+      setBinding(state, target, kbInText(sourcePart));
+      return true;
+    }
+    return false;
+  }
+
+  const copyVerb = segment.match(
+    /^\s*(copy-item|move-item|rename-item|copy|move|xcopy|robocopy|cp|mv)\b/i,
+  );
+  if (copyVerb) {
+    const destFlag = segment.match(
+      /(?:-destination|-newname)\s+["']?([^\s"';]+)/i,
+    );
+    const positional = tokenize(segment)
+      .slice(1)
+      .filter((t) => !t.startsWith("-") && !/^\/[a-z]+$/i.test(t));
+    const src = positional[0];
+    const dest = destFlag?.[1] ?? positional[1];
+    if (src && dest) {
+      const isDirDest = /[\\/]$/.test(dest);
+      const target = isDirDest ? dest + baseName(src) : dest;
+      const kb = kbInText(src) ?? lookupBinding(state, src) ?? null;
+      setBinding(state, target, kb);
+      if (/move|rename|^mv$/i.test(copyVerb[1] ?? "")) {
+        setBinding(state, src, null);
+        // Moving the bound file itself is not an overwrite loss.
+        const movedKb = kb;
+        if (movedKb) {
+          state.stage.overwrittenKbs = state.stage.overwrittenKbs.filter(
+            (k) => k !== movedKb,
+          );
+        }
+      }
+      return true;
+    }
+    return false;
+  }
+
+  const deleteVerb = /^\s*(remove-item|del|erase|rm|rmdir)\b/i;
+  if (deleteVerb.test(segment)) {
+    const positional = tokenize(segment)
+      .slice(1)
+      .filter((t) => !t.startsWith("-") && !/^\/[a-z]+$/i.test(t));
+    for (const target of positional) setBinding(state, target, null);
+    return positional.length > 0;
+  }
+
+  const contentVerb = /\b(set-content|add-content|out-file|tee-object)\b/i;
+  if (contentVerb.test(segment)) {
+    const pathFlag = segment.match(
+      /(?:-path|-filepath|-literalpath)\s+["']?([^\s"';]+)/i,
+    );
+    const positional = tokenize(segment)
+      .slice(1)
+      .filter((t) => !t.startsWith("-"));
+    const target = pathFlag?.[1] ?? positional[0];
+    if (target) setBinding(state, target, null);
+    return true;
+  }
+
+  if (redirect?.[1] && !/^\d+$/.test(redirect[1])) {
+    setBinding(state, redirect[1], null);
+    // An echo that only writes a file installs nothing. A real command
+    // with redirected output still runs, so fall through for it.
+    if (isEcho) return true;
+  }
+  void lower;
+  return false;
+}
+
+/**
+ * Process one command segment against the stage net state, in order:
+ * file writes update bindings, an uninstall negates an earlier install
+ * of the same KB (or every install when its target is unidentifiable),
+ * and only a net install verb bound to a KB or a still-bound package
+ * file counts. Echo narration never installs and never negates.
+ */
+function processSegment(state: StageState, segmentRaw: string): void {
+  let segment = segmentRaw.trim();
+  if (segment === "") return;
+
+  // Unwrap powershell/cmd wrappers so inner commands keep their order.
+  const wrapper = segment.match(
+    /^(?:powershell|pwsh)(\.exe)?\b[^"']*-(?:command|c)\s+(.*)$/i,
+  );
+  const cmdWrapper = segment.match(/^cmd(\.exe)?\s+\/c\s+(.*)$/i);
+  const inner = wrapper?.[2] ?? cmdWrapper?.[2];
+  if (inner !== undefined) {
+    const quoted = inner.match(/^"([\s\S]*)"$/) ?? inner.match(/^'([\s\S]*)'$/);
+    const body = quoted?.[1] ?? inner;
+    for (const part of splitCommands(body)) processSegment(state, part);
+    return;
+  }
+
+  if (CLASSIC_TOKEN.test(segment)) state.stage.installsClassic = true;
+
+  // Echo narration: only its redirection side effect is real.
+  const echoAt = segment.search(ECHO_TOKEN);
+  if (echoAt >= 0) {
+    const beforeEcho = segment.slice(0, echoAt).trim();
+    if (beforeEcho === "") {
+      processFileWrite(state, segment);
+      return;
+    }
+    segment = beforeEcho;
+  }
+  const commentAt = segment.search(/\s#/);
+  if (commentAt >= 0) segment = segment.slice(0, commentAt);
+
+  if (processFileWrite(state, segment)) return;
+
+  if (UNINSTALL_TOKEN.test(segment)) {
+    const explicit = [...segment.matchAll(/\bKB(\d{7})\b/gi)].map(
+      (m) => "KB" + m[1],
+    );
+    const kbFlag = segment.match(/\/kb:?\s*(\d{7})\b/i);
+    if (kbFlag?.[1]) explicit.push("KB" + kbFlag[1]);
+    const boundTargets = packageFilesIn(segment)
+      .map((file) => lookupBinding(state, file))
+      .filter((kb): kb is string => kb !== undefined);
+    const targets = [...new Set([...explicit, ...boundTargets])];
+    if (targets.length > 0) {
+      for (const kb of targets) removeInstall(state, kb);
+    } else {
+      // Unidentifiable uninstall target: it may remove the very KB
+      // that was installed, so no install in this stage stays proven.
+      for (const kb of [
+        ...state.stage.kbInstalls,
+        ...state.stage.unrecognizedKbs,
+      ]) {
+        removeInstall(state, kb);
+      }
+    }
+    return;
+  }
+  // msiexec /x removes an MSI product, never a KB package; it also
+  // never installs one.
+  if (/\bmsiexec(\.exe)?\s+\/x\b/i.test(segment)) return;
+
+  const verb = segment.match(INSTALL_VERB);
+  if (!verb || verb.index === undefined) return;
+  if (/^start-process$/i.test(verb[0])) {
+    if (!/\bwusa(\.exe)?\b/i.test(segment) && !/\.(msu|cab)\b/i.test(segment)) {
+      return;
+    }
+  }
+  const afterVerb = segment.slice(verb.index);
   const kbs: string[] = [];
   for (const m of afterVerb.matchAll(/\bKB(\d{7})\b/gi)) {
     kbs.push("KB" + m[1]);
   }
-  // Installing a file downloaded earlier (or in this same command)
-  // under a name that carries no KB id still counts, bound by file.
-  const localFiles = new Map(fileKbs);
-  recordDownload(segment, localFiles);
-  for (const m of afterVerb.matchAll(/[^\s"';]+\.(?:msu|cab)\b/gi)) {
-    const kb = localFiles.get(baseName(m[0]));
+  const article = afterVerb.match(/-kbarticleid\s+["']?(?:KB)?(\d{7})\b/i);
+  if (article?.[1]) kbs.push("KB" + article[1]);
+  for (const file of packageFilesIn(afterVerb)) {
+    const kb = lookupBinding(state, file);
     if (kb) kbs.push(kb);
   }
-  return kbs;
+  for (const kb of [...new Set(kbs)]) addInstall(state, kb);
+}
+
+function processCopy(state: StageState, body: string): void {
+  let tokens: string[];
+  const trimmed = body.trim();
+  if (trimmed.startsWith("[")) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (!Array.isArray(parsed)) return;
+      tokens = parsed.filter((t): t is string => typeof t === "string");
+    } catch {
+      return;
+    }
+  } else {
+    tokens = tokenize(body);
+  }
+  let fromStage = false;
+  const args: string[] = [];
+  for (const token of tokens) {
+    if (/^--from=/i.test(token)) fromStage = true;
+    else if (token.startsWith("--")) continue;
+    else args.push(token);
+  }
+  if (args.length < 2) return;
+  const dest = args[args.length - 1] ?? "";
+  const sources = args.slice(0, -1);
+  for (const src of sources) {
+    if (src === "." || src === "./" || src === "/") {
+      // Copying a whole tree can overwrite any bound package file.
+      for (const [key, bound] of [...state.fileKbs]) {
+        recordOverwritten(state, bound);
+        state.fileKbs.delete(key);
+      }
+      continue;
+    }
+    const isDirDest = /[\\/]$/.test(dest) || sources.length > 1;
+    const target = isDirDest
+      ? dest.replace(/[\\/]?$/, "/") + baseName(src)
+      : dest;
+    if (fromStage || /[*?]/.test(src)) {
+      // Content from another stage or a wildcard is unproven here.
+      setBinding(state, target, null);
+    } else {
+      setBinding(state, target, kbInText(src));
+    }
+  }
 }
 
 /**
- * Parse a Dockerfile into stages. KB installs are scoped to the stage
- * whose RUN line performs them: a KB installed in a build stage does
- * not patch the final image. Only the final stage ships, so only it
- * is judged; a final FROM <alias> inherits that stage, installs and
- * all, because that is what the image really contains.
+ * Parse a Dockerfile into stages with net state. Commands apply in
+ * order within a stage: an uninstall negates an earlier install, an
+ * overwrite deletes a package binding. Only the final stage ships, so
+ * only it is judged; a final FROM <alias> inherits that stage state
+ * (installs, bindings, classic features) and then applies its own
+ * commands on top, so an uninstall there negates the inherited KB.
  */
 export function dockerfileStages(content: string): DockerfileStage[] {
-  const stages: DockerfileStage[] = [];
-  let stage: DockerfileStage | null = null;
-  let fileKbs = new Map<string, string>();
+  const states: StageState[] = [];
+  let state: StageState | null = null;
   for (const { text, line } of logicalLines(content)) {
     const from = text.match(
       /^FROM\s+(?:--platform=\S+\s+)?(\S+)(?:\s+AS\s+(\S+))?/i,
     );
     if (from?.[1]) {
-      stage = {
+      const stage: DockerfileStage = {
         image: from[1],
         effectiveImage: from[1],
         line,
@@ -235,50 +564,58 @@ export function dockerfileStages(content: string): DockerfileStage[] {
         kbInstalls: [],
         unrecognizedKbs: [],
         installsClassic: false,
+        negatedKbs: [],
+        overwrittenKbs: [],
       };
-      stages.push(stage);
-      fileKbs = new Map<string, string>();
+      state = { stage, fileKbs: new Map(), workdir: "" };
+      const parent = [...states]
+        .reverse()
+        .find((s) => s.stage.alias === from[1]?.toLowerCase());
+      if (parent) {
+        stage.effectiveImage = parent.stage.effectiveImage;
+        stage.kbInstalls = [...parent.stage.kbInstalls];
+        stage.unrecognizedKbs = [...parent.stage.unrecognizedKbs];
+        stage.installsClassic = parent.stage.installsClassic;
+        stage.negatedKbs = [...parent.stage.negatedKbs];
+        stage.overwrittenKbs = [...parent.stage.overwrittenKbs];
+        state.fileKbs = new Map(parent.fileKbs);
+        state.workdir = parent.workdir;
+      }
+      states.push(state);
       continue;
     }
-    if (!stage) continue;
-    if (/Web-Asp-Net|aspnet_regiis|System\.Web/i.test(text)) {
-      stage.installsClassic = true;
+    if (!state) continue;
+    const workdir = text.match(/^WORKDIR\s+(\S+)/i);
+    if (workdir?.[1]) {
+      state.workdir = normalizePath(workdir[1], state.workdir);
+      continue;
     }
-    const copy = text.match(/^(?:COPY|ADD)\s+(?:--\S+\s+)*(\S+)\s+(\S+)/i);
-    if (copy?.[1] && copy[2]) {
-      const kb = copy[1].match(/\bKB(\d{7})\b/i);
-      if (kb?.[1]) fileKbs.set(baseName(copy[2]), "KB" + kb[1]);
+    const copy = text.match(/^(?:COPY|ADD)\s+(.*)$/i);
+    if (copy?.[1]) {
+      if (CLASSIC_TOKEN.test(text)) state.stage.installsClassic = true;
+      processCopy(state, copy[1]);
       continue;
     }
     const run = text.match(/^RUN\s+(.*)$/i);
     if (!run?.[1]) continue;
-    for (const segment of splitCommands(run[1])) {
-      for (const kb of segmentInstalledKbs(segment, fileKbs)) {
-        const list = KNOWN_CVE_KBS.has(kb)
-          ? stage.kbInstalls
-          : stage.unrecognizedKbs;
-        if (!list.includes(kb)) list.push(kb);
+    let body = run[1].trim();
+    if (body.startsWith("[")) {
+      try {
+        const parsed: unknown = JSON.parse(body);
+        if (Array.isArray(parsed)) {
+          body = parsed
+            .filter((t): t is string => typeof t === "string")
+            .join(" ");
+        }
+      } catch {
+        // Keep the raw body; verb matching still applies.
       }
-      recordDownload(segment, fileKbs);
+    }
+    for (const segment of splitCommands(body)) {
+      processSegment(state, segment);
     }
   }
-  // Resolve FROM <alias> inheritance for every stage.
-  const byAlias = new Map<string, DockerfileStage>();
-  for (const s of stages) {
-    const parent = byAlias.get(s.image.toLowerCase());
-    if (parent && parent !== s) {
-      s.effectiveImage = parent.effectiveImage;
-      for (const kb of parent.kbInstalls) {
-        if (!s.kbInstalls.includes(kb)) s.kbInstalls.push(kb);
-      }
-      for (const kb of parent.unrecognizedKbs) {
-        if (!s.unrecognizedKbs.includes(kb)) s.unrecognizedKbs.push(kb);
-      }
-      s.installsClassic = s.installsClassic || parent.installsClassic;
-    }
-    if (s.alias) byAlias.set(s.alias, s);
-  }
-  return stages;
+  return states.map((s) => s.stage);
 }
 
 /** The stage that ships: the last FROM in the file, if any. */
@@ -288,36 +625,138 @@ export function dockerfileFinalStage(content: string): DockerfileStage | null {
 }
 
 /**
- * Known CVE KBs actually installed in the final stage of a Dockerfile.
- * Comment lines, echoes, uninstalls, mentions and KB numbers that are
- * not in the verified CVE table never count.
+ * Known CVE KBs net-installed in the final stage of a Dockerfile.
+ * Comments, echoes, uninstalls (including install-then-uninstall),
+ * overwritten package files, mentions and KB numbers outside the
+ * verified CVE table never count.
  */
 export function dockerfileKbInstalls(content: string): string[] {
   return dockerfileFinalStage(content)?.kbInstalls ?? [];
+}
+
+export interface JudgeImageOptions {
+  installsClassic?: boolean;
+  negatedKbs?: string[];
+  overwrittenKbs?: string[];
+}
+
+/** Exact KBs for the OS/framework combo derivable from an image tag. */
+function comboKbs(lowerImage: string): {
+  exactKbs: string[] | null;
+  label: string;
+} {
+  const ltsc = lowerImage.match(/ltsc(2016|2019|2022|2025)/)?.[1] ?? "";
+  let framework = "";
+  if (lowerImage.startsWith("mcr.microsoft.com/dotnet/framework/aspnet")) {
+    const tag = lowerImage.split(":")[1] ?? "";
+    framework = tag.match(/^([0-9]+\.[0-9]+(?:\.[0-9]+)?)/)?.[1] ?? "";
+  }
+  if (!ltsc && !framework) return { exactKbs: null, label: "" };
+  const rows = SERVER_KB_TABLE.filter(
+    (row) =>
+      (!ltsc || row.os.includes(ltsc)) &&
+      (!framework || row.covers.includes(framework)),
+  );
+  const label = [
+    framework ? `.NET Framework ${framework}` : "",
+    ltsc ? `Windows Server ${ltsc}` : "",
+  ]
+    .filter((part) => part !== "")
+    .join(" on ");
+  return { exactKbs: rows.map((r) => r.kb), label };
+}
+
+function isValidFixedTagDate(date: string): boolean {
+  if (!/^\d{8}$/.test(date) || date < "20261208") return false;
+  const year = Number(date.slice(0, 4));
+  const month = Number(date.slice(4, 6));
+  const day = Number(date.slice(6, 8));
+  const parsed = new Date(Date.UTC(year, month - 1, day));
+  if (
+    parsed.getUTCFullYear() !== year ||
+    parsed.getUTCMonth() !== month - 1 ||
+    parsed.getUTCDate() !== day
+  ) {
+    return false;
+  }
+  const today = new Date().toISOString().slice(0, 10).replace(/-/g, "");
+  return date <= today;
 }
 
 export function judgeImage(
   image: string,
   kbInstalls: string[],
   unrecognizedKbs: string[] = [],
+  options: JudgeImageOptions = {},
 ): ImageJudgment {
   const lower = image.toLowerCase();
-  // Only a KB from the verified CVE table is positive evidence. Any
-  // other KB number installed in the Dockerfile proves nothing here.
+  // Only a KB from the verified CVE table, matching the OS/framework
+  // combo derivable from the tag, is positive evidence. A known CVE KB
+  // for the wrong combo proves nothing for this image.
   const knownKbs = kbInstalls.filter((kb) => KNOWN_CVE_KBS.has(kb));
+  const { exactKbs, label } = comboKbs(lower);
+  const matchingKbs =
+    exactKbs === null
+      ? knownKbs
+      : knownKbs.filter((kb) => exactKbs.includes(kb));
+  const mismatchedKbs = knownKbs.filter((kb) => !matchingKbs.includes(kb));
   const unknownKbs = [
     ...new Set([
       ...unrecognizedKbs,
       ...kbInstalls.filter((kb) => !KNOWN_CVE_KBS.has(kb)),
     ]),
   ];
+  const exactNote =
+    exactKbs !== null && exactKbs.length > 0
+      ? `The exact KB for ${label} is ${exactKbs.join(" or ")}. `
+      : "";
+  const mismatchNote =
+    mismatchedKbs.length > 0
+      ? `The Dockerfile installs ${mismatchedKbs.join(", ")}, a known ${CVE} KB but not for ${label || "this image combo"}, so it is not positive evidence for this image. ${exactNote}`
+      : "";
   const unknownNote =
     unknownKbs.length > 0
       ? `The Dockerfile installs ${unknownKbs.join(", ")}, which is not a known ${CVE} KB in the verified Server table, so it is not positive evidence for this CVE. `
       : "";
+  const negated = (options.negatedKbs ?? []).filter(
+    (kb) => !matchingKbs.includes(kb),
+  );
+  const negatedNote =
+    negated.length > 0
+      ? `${negated.join(", ")} was installed and then uninstalled in the final stage, so the shipped image is not patched by it. `
+      : "";
+  const overwritten = (options.overwrittenKbs ?? []).filter(
+    (kb) => !matchingKbs.includes(kb),
+  );
+  const overwrittenNote =
+    overwritten.length > 0
+      ? `The package file carrying ${overwritten.join(", ")} was overwritten before install, so that install proves nothing. `
+      : "";
+  const notes = mismatchNote + unknownNote + negatedNote + overwrittenNote;
   const guide = `Take the exact KB from the Microsoft Security Update Guide (${MSRC_GUIDE}) and install it in the Dockerfile, or move to a fixed base image.`;
+  const exactAction =
+    exactKbs !== null && exactKbs.length > 0
+      ? `Install ${exactKbs.join(" or ")} (${label}) in the final stage and rebuild, or move to a fixed base image. Exact KBs are listed in the Microsoft Security Update Guide (${MSRC_GUIDE}).`
+      : guide;
 
   if (/^mcr\.microsoft\.com\/dotnet\/(aspnet|runtime|sdk):/.test(lower)) {
+    if (options.installsClassic) {
+      if (matchingKbs.length > 0) {
+        return {
+          verdict: "PATCHED",
+          reason: `ASP.NET Core base image with classic ASP.NET features installed in the final stage, and the Dockerfile net-installs ${matchingKbs.join(", ")}, a known ${CVE} KB${label ? ` for ${label}` : ""}.`,
+          action:
+            "Rebuild and redeploy the image, then hunt per the checklist.",
+        };
+      }
+      return {
+        verdict: "AT-RISK",
+        reason:
+          notes +
+          "ASP.NET Core base image, but the final stage installs classic ASP.NET features (Web-Asp-Net/aspnet_regiis/System.Web), so this is not a Core-only stack and classic ASP.NET patch state is unproven.",
+        action: exactAction,
+      };
+    }
     return {
       verdict: "NOT-AFFECTED",
       reason:
@@ -326,20 +765,16 @@ export function judgeImage(
     };
   }
 
-  const aspnet = lower.match(
-    /^mcr\.microsoft\.com\/dotnet\/framework\/aspnet:([0-9.]+)[^:]*?(ltsc\d{4})?[^:]*?(\d{8})?$/,
-  );
   if (lower.startsWith("mcr.microsoft.com/dotnet/framework/aspnet")) {
     const tag = lower.split(":")[1] ?? "";
     const versionMatch = tag.match(/^([0-9]+\.[0-9]+(?:\.[0-9]+)?)/);
     const version = versionMatch?.[1] ?? "";
     const ltsc = tag.match(/ltsc(\d{4})/)?.[1] ?? "";
     const date = tag.match(/(\d{8})/)?.[1] ?? "";
-    void aspnet;
-    if (knownKbs.length > 0) {
+    if (matchingKbs.length > 0) {
       return {
         verdict: "PATCHED",
-        reason: `Dockerfile RUN in the final stage installs ${knownKbs.join(", ")}, a known ${CVE} KB, on top of the classic ASP.NET base image.`,
+        reason: `Dockerfile RUN in the final stage net-installs ${matchingKbs.join(", ")}, a known ${CVE} KB${label ? ` for ${label}` : ""}, on top of the classic ASP.NET base image.`,
         action:
           "Rebuild and redeploy the image, then hunt per the checklist; a patched image does not prove older containers were clean.",
       };
@@ -354,7 +789,7 @@ export function judgeImage(
       (version === "4.8" && ltsc === "2022") ||
       (version === "4.8" && ltsc === "2025") ||
       (version === "4.8.1" && (ltsc === "2016" || ltsc === "2019"));
-    if (fixedCombo && date >= "20261208") {
+    if (fixedCombo && isValidFixedTagDate(date)) {
       return {
         verdict: "PATCHED",
         reason: `Base image tag dated ${date} is a fixed tag for .NET Framework ${version} on ltsc${ltsc} (fixed tags start 20261208).`,
@@ -366,26 +801,38 @@ export function judgeImage(
       return {
         verdict: "AT-RISK",
         reason:
-          unknownNote +
+          notes +
           `No fixed tag exists for .NET Framework ${version || "unknown"} on ltsc${ltsc || "unknown"}; the base image cannot be fixed by retagging alone.`,
-        action: guide,
+        action: exactAction,
       };
     }
     if (fixedCombo && date && date < "20261208") {
       return {
         verdict: "AT-RISK",
         reason:
-          unknownNote +
+          notes +
           `Base image tag dated ${date} predates the 20261208 fixed tags for .NET Framework ${version} on ltsc${ltsc}.`,
         action: `Retag to a ${version} ltsc${ltsc} image dated 20261208 or later, rebuild and redeploy.`,
+      };
+    }
+    if (fixedCombo && date && !isValidFixedTagDate(date)) {
+      return {
+        verdict: "AT-RISK",
+        reason:
+          notes +
+          `Base image tag date ${date} is not a real, current calendar date, so it does not prove a fixed tag for .NET Framework ${version} on ltsc${ltsc}.`,
+        action: `Pin a fixed tag dated 20261208 or later where one exists. ${guide}`,
       };
     }
     return {
       verdict: "AT-RISK",
       reason:
-        unknownNote +
+        notes +
         "Classic ASP.NET base image, but the tag does not prove a fixed date/combination (floating or undated tag).",
-      action: `Pin a fixed tag dated 20261208 or later where one exists. ${guide}`,
+      action:
+        mismatchedKbs.length > 0
+          ? exactAction
+          : `Pin a fixed tag dated 20261208 or later where one exists. ${guide}`,
     };
   }
 
@@ -393,19 +840,19 @@ export function judgeImage(
     lower.includes("windows/servercore") ||
     lower.includes("servercore/iis")
   ) {
-    if (knownKbs.length > 0) {
+    if (matchingKbs.length > 0) {
       return {
         verdict: "PATCHED",
-        reason: `Dockerfile RUN in the final stage installs ${knownKbs.join(", ")}, a known ${CVE} KB; servercore images do not include the fix at any date, so the explicit install is the positive evidence.`,
+        reason: `Dockerfile RUN in the final stage net-installs ${matchingKbs.join(", ")}, a known ${CVE} KB${label ? ` for ${label}` : ""}; servercore images do not include the fix at any date, so the explicit install is the positive evidence.`,
         action: "Rebuild and redeploy the image.",
       };
     }
     return {
       verdict: "AT-RISK",
       reason:
-        unknownNote +
+        notes +
         "windows/servercore and servercore/iis images do not include the fix at any tag date; classic ASP.NET added on top would be unpatched.",
-      action: guide,
+      action: exactAction,
     };
   }
 
@@ -448,25 +895,48 @@ export function isEvidenceObject(value: unknown): value is HostEvidence {
   );
 }
 
-function normalizeKb(kb: string): string {
-  const m = kb.toUpperCase().match(/KB?\s*(\d{7})/);
-  return m ? "KB" + m[1] : kb.toUpperCase();
+/** Only a bare KB id counts; free text mentioning a KB proves nothing. */
+function normalizeKb(kb: string): string | null {
+  const m = kb
+    .trim()
+    .toUpperCase()
+    .match(/^KB(\d{7})$/);
+  return m ? "KB" + m[1] : null;
 }
 
 export function judgeEvidence(ev: HostEvidence, source: string): Finding {
   const finding = judgeEvidenceInner(ev, source);
   // Surface when the evidence was collected on every verdict, so a
   // stale or hand-edited file is visible instead of silently trusted.
-  if (typeof ev.collectedAt === "string" && ev.collectedAt !== "") {
-    finding.collectedAt = ev.collectedAt;
-    finding.reason += ` Evidence collectedAt: ${ev.collectedAt}.`;
-  } else if ("collectedAt" in ev && ev.collectedAt !== undefined) {
-    finding.reason += " Evidence collectedAt is present but is not a string.";
+  // A collectedAt that does not parse, predates the 2026-12-08 patch
+  // release, or sits in the future cannot prove a December KB or
+  // fixed build, so it blocks PATCHED like any type confusion.
+  const downgrade = (note: string): void => {
+    finding.reason += note;
     if (finding.verdict === "PATCHED") {
       finding.verdict = "AT-RISK";
       finding.action =
-        "Re-collect evidence with the collect-script output; a malformed collectedAt means the file cannot be trusted as-is.";
+        "Re-collect evidence with the collect-script output; a malformed or impossible collectedAt means the file cannot be trusted as-is.";
     }
+  };
+  if (typeof ev.collectedAt === "string" && ev.collectedAt.trim() !== "") {
+    finding.collectedAt = ev.collectedAt;
+    const parsed = Date.parse(ev.collectedAt);
+    if (Number.isNaN(parsed)) {
+      downgrade(
+        ` Evidence collectedAt: ${ev.collectedAt} (not a parseable date).`,
+      );
+    } else if (parsed < Date.parse("2026-12-08T00:00:00.000Z")) {
+      downgrade(
+        ` Evidence collectedAt: ${ev.collectedAt} (predates the 2026-12-08 patch release, so it cannot prove this fix).`,
+      );
+    } else if (parsed > Date.now() + 24 * 60 * 60 * 1000) {
+      downgrade(` Evidence collectedAt: ${ev.collectedAt} (in the future).`);
+    } else {
+      finding.reason += ` Evidence collectedAt: ${ev.collectedAt}.`;
+    }
+  } else if ("collectedAt" in ev && ev.collectedAt !== undefined) {
+    downgrade(" Evidence collectedAt is present but is not a date string.");
   } else {
     finding.reason += " Evidence collectedAt: not supplied.";
   }
@@ -523,9 +993,87 @@ function judgeEvidenceInner(ev: HostEvidence, source: string): Finding {
   ) {
     contradictions.push("installedKBs is not an array of KB strings");
   }
-  const kbs = (Array.isArray(rawKbs) ? rawKbs : [])
-    .filter((k): k is string => typeof k === "string")
-    .map(normalizeKb);
+  const kbs: string[] = [];
+  for (const entry of Array.isArray(rawKbs) ? rawKbs : []) {
+    if (typeof entry !== "string") continue;
+    const normalized = normalizeKb(entry);
+    if (normalized === null) {
+      contradictions.push(
+        `installedKBs entry ${JSON.stringify(entry)} is not a bare KB id`,
+      );
+    } else {
+      kbs.push(normalized);
+    }
+  }
+  // Type confusion in any verdict-bearing field blocks PATCHED: a
+  // string DWORD would silently drop the 4.x branch, a string appPools
+  // would hide a v2.0 pool, and so on.
+  if (
+    ev.frameworkReleaseDword !== undefined &&
+    (typeof ev.frameworkReleaseDword !== "number" ||
+      !Number.isInteger(ev.frameworkReleaseDword) ||
+      ev.frameworkReleaseDword < 0)
+  ) {
+    contradictions.push(
+      `frameworkReleaseDword is ${JSON.stringify(ev.frameworkReleaseDword)}, not a non-negative integer`,
+    );
+  }
+  if (
+    ev.frameworkVersion !== undefined &&
+    (typeof ev.frameworkVersion !== "string" ||
+      ev.frameworkVersion.trim() === "" ||
+      ev.frameworkVersion.trim() !== ev.frameworkVersion)
+  ) {
+    contradictions.push(
+      `frameworkVersion is ${JSON.stringify(ev.frameworkVersion)}, not a clean version string`,
+    );
+  }
+  for (const field of ["osCaption", "hostname"] as const) {
+    if (ev[field] !== undefined && typeof ev[field] !== "string") {
+      contradictions.push(`${field} is not a string`);
+    }
+  }
+  for (const field of ["systemWebFileBuild", "systemWeb35FileBuild"] as const) {
+    const value: unknown = ev[field];
+    if (
+      value !== undefined &&
+      (typeof value !== "string" || !/^\d+(\.\d+)+$/.test(value))
+    ) {
+      contradictions.push(
+        `${field} is ${JSON.stringify(value)}, not a file build string`,
+      );
+    }
+  }
+  if (ev.appPools !== undefined && !Array.isArray(ev.appPools)) {
+    contradictions.push("appPools is not an array of pool objects");
+  }
+  if (Array.isArray(ev.appPools)) {
+    for (const pool of ev.appPools) {
+      if (typeof pool !== "object" || pool === null || Array.isArray(pool)) {
+        contradictions.push("appPools entry is not a pool object");
+        continue;
+      }
+      const runtime: unknown = pool.managedRuntimeVersion;
+      if (
+        runtime !== undefined &&
+        (typeof runtime !== "string" || !/^v\d+(\.\d+)?$/i.test(runtime))
+      ) {
+        contradictions.push(
+          `appPools managedRuntimeVersion is ${JSON.stringify(runtime)}, not a clean runtime version`,
+        );
+      }
+      if (pool.name !== undefined && typeof pool.name !== "string") {
+        contradictions.push("appPools name is not a string");
+      }
+    }
+  }
+  if (
+    ev.bindings !== undefined &&
+    (!Array.isArray(ev.bindings) ||
+      ev.bindings.some((b) => typeof b !== "string"))
+  ) {
+    contradictions.push("bindings is not an array of strings");
+  }
   const pools = (Array.isArray(ev.appPools) ? ev.appPools : []).filter(
     (pool) => typeof pool === "object" && pool !== null,
   );
@@ -738,6 +1286,19 @@ function judgeEvidenceInner(ev: HostEvidence, source: string): Finding {
   }
 
   if (branches.length === 0) {
+    if (contradictions.length > 0) {
+      return {
+        verdict: "AT-RISK",
+        subject,
+        source,
+        reason:
+          "Evidence contradicts itself or carries malformed fields, so no branch can be called PATCHED." +
+          contradictionNote,
+        action:
+          "Re-collect evidence with the collect-script output and scan again. " +
+          guideAction,
+      };
+    }
     if (classicPresent) {
       return {
         verdict: "AT-RISK",
@@ -993,6 +1554,11 @@ export function scanTree(root: string, ignoreDirs: string[] = []): ScanResult {
       stage.effectiveImage,
       stage.kbInstalls,
       stage.unrecognizedKbs,
+      {
+        installsClassic: stage.installsClassic,
+        negatedKbs: stage.negatedKbs,
+        overwrittenKbs: stage.overwrittenKbs,
+      },
     );
     let verdict = j.verdict;
     let reason = j.reason;

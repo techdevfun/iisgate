@@ -258,3 +258,81 @@ test("unknown command exits 2 with help", () => {
   const r = run(["frobnicate"]);
   assert.equal(r.code, 2);
 });
+
+test("dockerfile negation, overwrite, core-classic and combo traps exit 1", () => {
+  const sc =
+    "FROM mcr.microsoft.com/windows/servercore/iis:windowsservercore-ltsc2022\n";
+  const cases = {
+    "install then uninstall":
+      sc +
+      "RUN wusa.exe C:\\KB5137287.msu /quiet && wusa.exe /uninstall C:\\KB5137287.msu\n",
+    "dism remove-package after install":
+      sc +
+      "RUN wusa.exe C:\\KB5137287.msu /quiet\nRUN dism /online /remove-package /packagepath:C:\\KB5137287.cab\n",
+    "alias inherit then uninstall": [
+      "FROM mcr.microsoft.com/windows/servercore/iis:windowsservercore-ltsc2022 AS base",
+      "RUN wusa.exe C:\\KB5137287.msu /quiet",
+      "FROM base",
+      "RUN wusa.exe /uninstall C:\\KB5137287.msu",
+      "",
+    ].join("\n"),
+    "COPY overwrite of bound file":
+      sc +
+      "COPY KB5137287.msu C:\\update.msu\nCOPY evil.msu C:\\update.msu\nRUN wusa.exe C:\\update.msu /quiet\n",
+    "download overwrite of bound file":
+      sc +
+      "RUN Invoke-WebRequest https://example.invalid/KB5137287.msu -OutFile C:\\update.msu\nRUN Invoke-WebRequest https://example.invalid/evil.msu -OutFile C:\\update.msu\nRUN wusa.exe C:\\update.msu /quiet\n",
+    "core image plus classic feature":
+      "FROM mcr.microsoft.com/dotnet/aspnet:8.0-windowsservercore-ltsc2022\nRUN Install-WindowsFeature Web-Asp-Net45\n",
+    "KB for the wrong combo":
+      "FROM mcr.microsoft.com/dotnet/framework/aspnet:3.5-windowsservercore-ltsc2019\nRUN wusa.exe C:\\KB5137282.msu /quiet\n",
+    "servercore KB for the wrong OS":
+      "FROM mcr.microsoft.com/windows/servercore/iis:windowsservercore-ltsc2019\nRUN wusa.exe C:\\KB5137287.msu /quiet\n",
+  };
+  for (const [name, dockerfile] of Object.entries(cases)) {
+    const dir = tempTree({ Dockerfile: dockerfile });
+    const r = run(["scan", dir, "--json"]);
+    assert.equal(r.code, 1, name);
+    assert.equal(JSON.parse(r.stdout).overall, "AT-RISK", name);
+  }
+});
+
+test("evidence type confusion traps exit 1 through the CLI", () => {
+  const base = {
+    iisgateEvidence: 1,
+    hostname: "WEB01",
+    osCaption: "Microsoft Windows Server 2022 Standard",
+    collectedAt: "2026-12-10T01:00:00.000Z",
+    frameworkReleaseDword: 528040,
+    dotNet35Installed: true,
+    systemWebFileBuild: "4.8.4813.0",
+    systemWeb35FileBuild: "2.0.50727.9192",
+    installedKBs: ["KB5137287"],
+    pendingReboot: false,
+    appPools: [{ name: "DefaultAppPool", managedRuntimeVersion: "v4.0" }],
+  };
+  const cases = {
+    "dword as string": {
+      ...base,
+      frameworkReleaseDword: "528040",
+      systemWebFileBuild: "4.8.1000.0",
+    },
+    "appPools as string": {
+      ...base,
+      dotNet35Installed: false,
+      appPools: "v2.0",
+    },
+    "KB free text": { ...base, installedKBs: ["see KB5137287 note"] },
+    "collectedAt garbage": { ...base, collectedAt: "not-a-date" },
+    "collectedAt pre-patch": {
+      ...base,
+      collectedAt: "2020-01-01T00:00:00.000Z",
+    },
+  };
+  for (const [name, evidence] of Object.entries(cases)) {
+    const dir = tempTree({ "evidence.json": JSON.stringify(evidence) });
+    const r = run(["scan", dir, "--json"]);
+    assert.equal(r.code, 1, name);
+    assert.equal(JSON.parse(r.stdout).overall, "AT-RISK", name);
+  }
+});

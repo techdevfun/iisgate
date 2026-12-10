@@ -76,14 +76,23 @@ NO-FIX or AT-RISK is present, `2` when the worst verdict is UNKNOWN
 PATCHED requires one of: the fixed KB installed for that exact OS and
 framework combination, a System.Web file build at or above the fixed
 build for the branch, a fixed container base-image tag, or a Dockerfile
-`RUN` line in the final stage that actually installs a known
-CVE-2026-142748 KB from the table below. A comment or echo mentioning a
-KB, an uninstall, a wrong KB number, and a KB installed only in an
-earlier build stage never count. A pending reboot after the KB is
-AT-RISK, because the fix is not live yet. Evidence that contradicts
-itself (for example the right KB listed next to a System.Web build
-below the fixed build, or a non-boolean `pendingReboot`) is AT-RISK,
-never PATCHED, and every evidence finding surfaces its `collectedAt`.
+`RUN` line in the final stage that net-installs the exact KB for the
+OS/framework combination derivable from the image tag. A comment or
+echo mentioning a KB, a wrong KB number, a known KB for the wrong
+combination, and a KB installed only in an earlier build stage never
+count. Installing a KB and then uninstalling it in the same stage
+(including a final stage that inherits a patched stage and then
+removes the KB) ships unpatched and is AT-RISK. A downloaded or copied
+package file only counts while it is still bound to that KB: if a
+later COPY or download overwrites the file, the binding is gone. A
+pending reboot after the KB is AT-RISK, because the fix is not live
+yet. Evidence that contradicts itself or carries malformed fields (for
+example the right KB listed next to a System.Web build below the fixed
+build, a non-boolean `pendingReboot`, a string `frameworkReleaseDword`
+or `appPools`, or an `installedKBs` entry that is not a bare KB id) is
+AT-RISK, never PATCHED. Every evidence finding surfaces its
+`collectedAt`; a `collectedAt` that does not parse, predates the
+2026-12-08 patch release, or sits in the future also blocks PATCHED.
 
 Reachability note: exploitation requires a reachable `.aspx` compiled as
 VB.NET, including pages with no language declared, because VB is the
@@ -104,7 +113,10 @@ safety, so they are AT-RISK, not safe.
   fixed only for 4.8 (ltsc2016/ltsc2019) and 4.8.1 (ltsc2022/ltsc2025).
   3.5, 4.6.2, 4.7.x and 4.8-on-ltsc2022 have no fixed tag.
   `windows/servercore` and `servercore/iis` do not include the fix at any
-  date; the update must be installed in the Dockerfile.
+  date; the update must be installed in the Dockerfile. An ASP.NET Core
+  base image whose final stage installs classic features
+  (Web-Asp-Net, aspnet_regiis, System.Web) is AT-RISK, not
+  NOT-AFFECTED, unless the exact KB is net-installed there.
 - Host-evidence JSON (schema below), collected by `collect-script`.
 
 ## Host evidence schema
@@ -203,7 +215,8 @@ pre-deploy and evidence gate, not a fleet scanner replacement.
 - `web.config` targetFramework is what an app targets, not proof of the
   framework installed on its host.
 - Evidence files are only as trustworthy as their collection; every
-  evidence finding surfaces `collectedAt` so stale evidence is visible.
+  evidence finding surfaces `collectedAt` so stale evidence is visible,
+  and a malformed, pre-patch or future `collectedAt` blocks PATCHED.
   The `init` example is written as `example-evidence.json.example`, a
   template that scan ignores; an `EXAMPLE-HOST` file is never PATCHED.
 - The built-in KB table covers Windows Server rows verified on
