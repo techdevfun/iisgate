@@ -2040,3 +2040,87 @@ test("env concat parity and Environment folder builders", () => {
     );
   }
 });
+
+test("prefix variables and builder return values derive or block safe", () => {
+  const sc =
+    "FROM mcr.microsoft.com/windows/servercore/iis:windowsservercore-ltsc2022\n";
+  const bound = "COPY KB5137287.msu C:\\app\\update.msu\n";
+  const install = "RUN wusa.exe C:\\app\\update.msu /quiet\n";
+  const ps = (inner) => `RUN powershell -Command "${inner}"\n`;
+  for (const run of [
+    // A prefix held in a variable joins exactly like the inline
+    // form, for every fixed Windows value and a literal prefix,
+    // including a two-hop assignment.
+    ps("$a=$env:SystemDrive; ri ($a + '\\app\\update.msu')"),
+    ps("$a=$env:windir; ri ($a + '\\..\\app\\update.msu')"),
+    ps("$a=$env:SystemRoot; ri ($a + '\\..\\app\\update.msu')"),
+    ps("$a=$env:SystemDrive; $b=$a; ri ($b + '\\app\\update.msu')"),
+    ps("$a='C:'; ri ($a + '\\app\\update.msu')"),
+    ps(
+      "$a=[Environment]::GetFolderPath('Windows'); ri ($a + '\\..\\app\\update.msu')",
+    ),
+    ps(
+      "$a=[Environment]::SystemDirectory; ri ($a + '\\..\\..\\app\\update.msu')",
+    ),
+    // The same prefix in other path positions.
+    ps("$a='C:'; [IO.File]::Delete($a+'\\app\\update.msu')"),
+    ps("$a='C:'; ri (Join-Path $a 'app\\update.msu')"),
+    ps("$a='C:'; Copy-Item evil.msu ($a+'\\app\\update.msu')"),
+    ps("$a='C:'; $p=@{Path=$a+'\\app\\update.msu'}; ri @p"),
+    ps("$a='C:'; $b=$a+'\\app\\update.msu'; ri $b"),
+    // A prefix that cannot be derived blocks a safe verdict.
+    ps("$a=$env:Whatever; ri ($a + '\\app\\update.msu')"),
+    ps("$a=Get-Random; ri ($a + '\\app\\update.msu')"),
+    ps("ri ($zz + '\\app\\update.msu')"),
+    // Builder return values: a defined function, Resolve-Path,
+    // the env: drive entry value, and the current location.
+    ps("function p { 'C:\\app\\update.msu' }; ri (p)"),
+    ps("function p { $env:SystemDrive + '\\app\\update.msu' }; ri (p)"),
+    ps("function p { return 'C:\\app\\update.msu' }; ri (p)"),
+    ps("function p { 'C:\\app\\update.msu' }; $a=p; ri $a"),
+    ps("function p { Get-Random }; ri (p)"),
+    ps("ri (Resolve-Path 'C:\\app\\update.msu')"),
+    ps("ri (Resolve-Path ($env:SystemDrive + '\\app\\update.msu'))"),
+    ps("$a=Resolve-Path 'C:\\app\\update.msu'; ri $a"),
+    ps("ri ((Get-Item env:SystemDrive).Value + '\\app\\update.msu')"),
+    ps("ri ((Get-ChildItem env:SystemDrive).Value + '\\app\\update.msu')"),
+    ps("ri ((Get-Item env:Whatever).Value + '\\app\\update.msu')"),
+    ps("ri ((Get-Location).Path + '\\update.msu')"),
+    ps("$a=(Get-Location).Path; ri ($a + '\\update.msu')"),
+    ps("ri ($PWD.Path + '\\update.msu')"),
+    // A known WORKDIR makes Get-Location derivable onto the bound
+    // file.
+    "WORKDIR C:\\app\n" + ps("ri ((Get-Location).Path + '\\update.msu')"),
+    "WORKDIR C:\\app\n" + ps("ri (Resolve-Path 'update.msu')"),
+  ]) {
+    const df = sc + bound + run + install;
+    assert.deepEqual(dockerfileKbInstalls(df), [], run);
+    assert.equal(judgeDockerfile(df).verdict, "AT-RISK", run);
+  }
+  // Controls: the same forms elsewhere, and read-only uses of an
+  // underivable builder, keep the bound file proven.
+  for (const run of [
+    ps("$a=$env:SystemDrive; ri ($a + '\\other\\x.msu')"),
+    ps("$a='C:'; ri ($a + '\\other\\x.msu')"),
+    ps(
+      "$a=[Environment]::GetFolderPath('Windows'); ri ($a + '\\other\\x.msu')",
+    ),
+    ps("$a='C:'; $p=@{Path=$a+'\\other\\x.msu'}; ri @p"),
+    ps("function p { 'C:\\other\\x.msu' }; ri (p)"),
+    ps("ri (Resolve-Path 'C:\\other\\x.msu')"),
+    ps("ri ((Get-Item env:SystemDrive).Value + '\\other\\x.msu')"),
+    ps("ri ((Get-ChildItem env:SystemDrive).Value + '\\other\\x.msu')"),
+    "WORKDIR C:\\other\n" + ps("ri ((Get-Location).Path + '\\x.msu')"),
+    "WORKDIR C:\\other\n" + ps("ri (Resolve-Path 'x.msu')"),
+    ps(
+      "[IO.File]::Exists([IO.Path]::GetTempPath() + '..\\..\\app\\update.msu')",
+    ),
+    ps("[IO.File]::Exists($env:Whatever + '\\app\\update.msu')"),
+  ]) {
+    assert.deepEqual(
+      dockerfileKbInstalls(sc + bound + run + install),
+      ["KB5137287"],
+      run,
+    );
+  }
+});

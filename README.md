@@ -144,12 +144,26 @@ quoted string, `%SystemDrive%` under cmd,
 `[Environment]::GetFolderPath('Windows')` and its enum form
 `[Environment]::GetFolderPath([Environment+SpecialFolder]::Windows)`,
 `[Environment]::GetFolderPath('System')` and
-`[Environment]::SystemDirectory`. A builder or scriptblock
+`[Environment]::SystemDirectory`. A prefix held in a variable
+joins exactly like the inline form (`$a=$env:SystemDrive; ri
+($a + '\app\update.msu')`, `$a='C:'; ri ($a +
+'\app\update.msu')`, including a two-hop assignment), and a
+builder that returns a path names that path: a defined function
+return value (`function p { 'C:\app\update.msu' }; ri (p)`),
+`ri (Resolve-Path 'C:\app\update.msu')`, the env: drive entry
+value (`ri ((Get-Item env:SystemDrive).Value +
+'\app\update.msu')`, including the `Get-ChildItem` form), and
+`ri ((Get-Location).Path + '\update.msu')` when a WORKDIR is
+known. A builder or scriptblock
 payload that cannot be derived blocks a safe verdict, including
 an environment name with no fixed value, a user-profile
 SpecialFolder, `[IO.Path]::GetTempPath()` with no declared
-TMP/TEMP, and `[IO.Directory]::GetCurrentDirectory()` or
-`[Environment]::CurrentDirectory` with no known WORKDIR. A PowerShell backtick
+TMP/TEMP, `[IO.Directory]::GetCurrentDirectory()` or
+`[Environment]::CurrentDirectory` with no known WORKDIR, a
+function return value or prefix variable that cannot be
+derived, and `(Get-Location).Path` with no known WORKDIR. A
+read-only use such as `[IO.File]::Exists` over an underivable
+builder writes nothing and does not block a safe verdict. A PowerShell backtick
 escape inside a verb or argument is unescaped before judging, so
 an escaped uninstall verb still negates; a backtick form that
 cannot be resolved in a command touching the patch state blocks a

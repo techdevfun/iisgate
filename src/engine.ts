@@ -2653,6 +2653,7 @@ function literalCallArg(
   arg: string,
   psVars?: Map<string, PsVar>,
   envVars?: Map<string, StageVar>,
+  workdir?: string,
 ): string | null {
   const trimmed = arg.trim().replace(/;$/, "");
   const quoted = trimmed.match(/^(['"])([\s\S]*)\1$/);
@@ -2663,7 +2664,7 @@ function literalCallArg(
     // cmd) when the shell builds it: "$env:SystemDrive\app\..."
     // names the expanded path. An underivable name is null.
     let ok = true;
-    const expanded = inner.replace(
+    let expanded = inner.replace(
       /\$\{env:([A-Za-z_][A-Za-z0-9_()]*)\}|\$env:([A-Za-z_][A-Za-z0-9_()]*)|%([A-Za-z_][A-Za-z0-9_()]*)%/gi,
       (whole, braced: string, plain: string, cmd: string) => {
         const value = envValue(envVars, braced ?? plain ?? cmd ?? "");
@@ -2671,17 +2672,47 @@ function literalCallArg(
         return value ?? whole;
       },
     );
+    // A known string variable interpolates the same way:
+    // "$a\app\update.msu" with $a='C:' names that path. An
+    // underivable variable is null, never a guessed path.
+    expanded = expanded.replace(
+      /\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g,
+      (whole, braced: string, plain: string) => {
+        const name = braced ?? plain ?? "";
+        if (/^(null|true|false)$/i.test(name)) return whole;
+        const known = psVars?.get(name.toLowerCase());
+        if (known?.kind !== "string") {
+          ok = false;
+          return whole;
+        }
+        return known.value;
+      },
+    );
     return ok ? expanded : null;
   }
+  // A builder expression in argument position (Resolve-Path,
+  // (Get-Item env:SystemDrive).Value, (Get-Location).Path, $PWD)
+  // derives to the path it returns, like a static builder does.
+  if (
+    /^(?:\(\s*)?(?:resolve-path|get-location|get-item|get-childitem|gi|gci)\b/i.test(
+      trimmed,
+    ) ||
+    /^\$(?:\{pwd\}?|pwd\b)/i.test(trimmed)
+  ) {
+    return deriveBuilderExpression(trimmed, psVars, envVars, workdir);
+  }
   const paren = trimmed.match(/^\(([\s\S]*)\)$/);
-  if (paren) return literalCallArg(paren[1] ?? "", psVars, envVars);
+  if (paren) return literalCallArg(paren[1] ?? "", psVars, envVars, workdir);
   // A concatenation of derivable parts ($env:SystemDrive +
-  // '\app\update.msu', a GetFolderPath call + a suffix) is the
-  // joined literal, in every argument position.
+  // '\app\update.msu', a GetFolderPath call + a suffix, a known
+  // prefix variable + a suffix) is the joined literal, in every
+  // argument position. Each part must derive strictly: a bare
+  // word in expression position is a command invocation whose
+  // output cannot be derived, not a string.
   const concatParts = splitTopLevel(trimmed, "+");
   if (concatParts.length > 1) {
     const values = concatParts.map((part) =>
-      literalCallArg(part, psVars, envVars),
+      strictLiteralExpr(part, psVars, envVars, workdir),
     );
     return values.every((value) => value !== null) ? values.join("") : null;
   }
@@ -2698,9 +2729,9 @@ function literalCallArg(
   // literal first ([Environment]::GetFolderPath('Windows'),
   // [Environment]::SystemDirectory and friends).
   if (trimmed.includes("::")) {
-    const folded = normalizeStaticBuilders(trimmed, envVars);
+    const folded = normalizeStaticBuilders(trimmed, envVars, workdir);
     if (folded !== trimmed) {
-      return literalCallArg(folded, psVars, envVars);
+      return literalCallArg(folded, psVars, envVars, workdir);
     }
   }
   const varRef = trimmed.match(/^\$([A-Za-z_][A-Za-z0-9_]*)$/);
@@ -2731,12 +2762,311 @@ function literalCallArg(
       }
     }
     if (parts.length === 0) return null;
-    return combinePathParts(
-      parts.map((part) => literalCallArg(part, psVars, envVars) ?? part),
-    );
+    const values: string[] = [];
+    for (const part of parts) {
+      const value = literalCallArg(part, psVars, envVars, workdir);
+      if (value === null) {
+        // A part written through a variable or expression that
+        // cannot be derived names no proven path; a bare word is
+        // a literal path segment in argument position.
+        if (/[$([]/.test(part)) return null;
+        values.push(part);
+      } else {
+        values.push(value);
+      }
+    }
+    return combinePathParts(values);
   }
   if (/^-?\d+$/.test(trimmed)) return trimmed;
   if (/^[^\s$@{}()[\];|&,+'"]+$/.test(trimmed)) return trimmed;
+  return null;
+}
+
+/**
+ * Split a parenthesized expression with an optional member suffix:
+ * (Get-Item env:SystemDrive).Value is core "Get-Item
+ * env:SystemDrive" with member "Value". Null when the text is not
+ * one parenthesized group with at most that suffix.
+ */
+function splitParenMember(
+  expr: string,
+): { core: string; member: string | null; end: number } | null {
+  const trimmed = expr.trim();
+  if (!trimmed.startsWith("(")) return null;
+  let depth = 0;
+  let quote: string | null = null;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i] ?? "";
+    if (quote) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === "(" || ch === "{" || ch === "[") depth += 1;
+    else if (ch === ")" || ch === "}" || ch === "]") {
+      depth -= 1;
+      if (depth === 0) {
+        const afterClose = trimmed.slice(i + 1);
+        const rest = afterClose.trimStart();
+        if (!rest.startsWith(".")) {
+          return { core: trimmed.slice(1, i), member: null, end: i + 1 };
+        }
+        const member = rest.match(
+          /^\.\s*(value|path|providerpath|fullname|name|directoryname|extension|tostring\s*\(\s*\))(?![A-Za-z0-9_])/i,
+        );
+        if (!member?.[1]) return null;
+        return {
+          core: trimmed.slice(1, i),
+          member: member[1].toLowerCase().replace(/[\s()]/g, ""),
+          end:
+            i +
+            1 +
+            (afterClose.length - rest.length) +
+            (member[0]?.length ?? 0),
+        };
+      }
+    }
+  }
+  return null;
+}
+
+/** The one positional argument of a builder cmdlet, or null. */
+function builderArg(rest: string): string | null {
+  const tokens = splitArgTokens(rest);
+  let positional: string | null = null;
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i] ?? "";
+    const flag = token.match(/^-(path|literalpath|name)(?:[:=]([\s\S]*))?$/i);
+    if (flag) {
+      const value = flag[2] || tokens[i + 1];
+      if (!value || positional !== null) return null;
+      if (!flag[2]) i += 1;
+      positional = value;
+    } else if (/^-(force|recurse|relative)$/i.test(token)) {
+      if (/^-relative$/i.test(token)) return null;
+    } else if (token.startsWith("-")) {
+      return null;
+    } else if (positional !== null) {
+      return null;
+    } else {
+      positional = token;
+    }
+  }
+  return positional;
+}
+
+/**
+ * Derive a builder expression that returns a path: Resolve-Path
+ * of a literal, (Get-Item env:NAME).Value and its Get-ChildItem
+ * form, (Get-Item <path>).FullName and friends, (Get-Location)
+ * / (Get-Location).Path and $PWD / $PWD.Path (the stage WORKDIR
+ * when one is known). Null when the returned path cannot be
+ * derived; the caller blocks a safe verdict when such a builder
+ * sits in a segment touching the patch state.
+ */
+function deriveBuilderExpression(
+  expr: string,
+  psVars?: Map<string, PsVar>,
+  envVars?: Map<string, StageVar>,
+  workdir?: string,
+): string | null {
+  const trimmed = expr.trim().replace(/;$/, "");
+  const pwd = trimmed.match(
+    /^\$(?:\{pwd\}|pwd)(?:\s*\.\s*(path|providerpath))?$/i,
+  );
+  if (pwd) return workdir ? workdir : null;
+  const sub = trimmed.match(/^\$\(([\s\S]*)\)$/);
+  if (sub)
+    return deriveBuilderExpression(sub[1] ?? "", psVars, envVars, workdir);
+  const parenMember = splitParenMember(trimmed);
+  if (parenMember && parenMember.end !== trimmed.length) return null;
+  const core = (parenMember ? parenMember.core : trimmed).trim();
+  const member = parenMember?.member ?? null;
+  const head = core.match(
+    /^(?:[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)+\\)?(resolve-path|get-location|get-item|get-childitem|gi|gci)\b([\s\S]*)$/i,
+  );
+  if (!head?.[1]) {
+    // A parenthesized builder with a member, one level in:
+    // ((Get-Item env:SystemDrive).Value).
+    if (parenMember && member === null) {
+      return deriveBuilderExpression(core, psVars, envVars, workdir);
+    }
+    return null;
+  }
+  const verb = head[1].toLowerCase();
+  const rest = head[2] ?? "";
+  if (verb === "get-location") {
+    if (rest.trim() !== "") return null;
+    return member === null ||
+      member === "path" ||
+      member === "providerpath" ||
+      member === "tostring"
+      ? workdir
+        ? workdir
+        : null
+      : null;
+  }
+  const arg = builderArg(rest);
+  if (arg === null) return null;
+  if (verb === "resolve-path") {
+    if (
+      member !== null &&
+      member !== "path" &&
+      member !== "providerpath" &&
+      member !== "tostring"
+    ) {
+      return null;
+    }
+    const value = literalCallArg(arg, psVars, envVars, workdir);
+    if (value === null || /[*?]/.test(value)) return null;
+    if (/^[a-z][a-z0-9]*:/i.test(value) && !/^[a-z]:[\\/]/i.test(value)) {
+      // A provider path (env:SystemDrive) is not a file path.
+      return null;
+    }
+    if (/^[a-z]:[\\/]/i.test(value) || /^\\\\/.test(value)) return value;
+    if (/^[\\/]/.test(value)) {
+      const drive = workdir?.match(/^[a-z]:/i)?.[0];
+      return drive ? drive + value : null;
+    }
+    if (!workdir) return null;
+    return value === "." || value === "./"
+      ? workdir
+      : combinePathParts([workdir, value]);
+  }
+  // Get-Item / Get-ChildItem over the env: drive returns the
+  // environment entry; its .Value is the fixed Windows value,
+  // exactly like $env:NAME.
+  const envArg = stripQuotes(arg.trim()).match(
+    /^env:([A-Za-z_][A-Za-z0-9_()]*)$/i,
+  );
+  if (envArg?.[1]) {
+    return member === "value" ? envValue(envVars, envArg[1]) : null;
+  }
+  const value = literalCallArg(arg, psVars, envVars, workdir);
+  if (value === null || /[*?]/.test(value)) return null;
+  if (
+    (verb === "get-childitem" || verb === "gci") &&
+    !baseName(value).includes(".")
+  ) {
+    // Listing a directory returns its children, not the directory.
+    return null;
+  }
+  if (
+    member === null ||
+    member === "fullname" ||
+    member === "path" ||
+    member === "providerpath" ||
+    member === "tostring"
+  ) {
+    return value;
+  }
+  if (member === "name") return baseName(value);
+  if (member === "directoryname") {
+    const at = Math.max(value.lastIndexOf("\\"), value.lastIndexOf("/"));
+    return at > 0 ? value.slice(0, at) : "";
+  }
+  if (member === "extension") {
+    const name = baseName(value);
+    const dot = name.lastIndexOf(".");
+    return dot > 0 ? name.slice(dot) : "";
+  }
+  return null;
+}
+
+/**
+ * An expression derivable as one literal string in expression
+ * position: a quoted literal, a known string variable, an $env:
+ * reference, a concatenation of derivable parts (a prefix held in
+ * a variable joins exactly like the inline form), a builder
+ * expression, a .NET static builder, or Join-Path. A bare word
+ * is a command invocation in expression position, so it derives
+ * nothing; a bare path token keeps its literal reading.
+ */
+function strictLiteralExpr(
+  expr: string,
+  psVars?: Map<string, PsVar>,
+  envVars?: Map<string, StageVar>,
+  workdir?: string,
+): string | null {
+  const trimmed = expr.trim().replace(/;$/, "");
+  if (trimmed === "") return null;
+  if (/^(['"])[\s\S]*\1$/.test(trimmed)) {
+    return literalCallArg(trimmed, psVars, envVars, workdir);
+  }
+  const concatParts = splitTopLevel(trimmed, "+");
+  if (concatParts.length > 1) {
+    const values = concatParts.map((part) =>
+      strictLiteralExpr(part, psVars, envVars, workdir),
+    );
+    return values.every((value) => value !== null) ? values.join("") : null;
+  }
+  if (
+    /^(?:\(\s*)?(?:resolve-path|get-location|get-item|get-childitem|gi|gci)\b/i.test(
+      trimmed,
+    ) ||
+    /^\$(?:\{pwd\}?|pwd\b)/i.test(trimmed)
+  ) {
+    return deriveBuilderExpression(trimmed, psVars, envVars, workdir);
+  }
+  const varRef = trimmed.match(/^\$([A-Za-z_][A-Za-z0-9_]*)$/);
+  if (varRef?.[1]) {
+    const known = psVars?.get(varRef[1].toLowerCase());
+    return known?.kind === "string" ? known.value : null;
+  }
+  const memberRef = trimmed.match(
+    /^\$([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*(value|fullname|path|providerpath|name|directoryname|extension)$/i,
+  );
+  if (memberRef?.[1] && memberRef[2]) {
+    const known = psVars?.get(memberRef[1].toLowerCase());
+    if (known?.kind !== "string") return null;
+    const member = memberRef[2].toLowerCase();
+    if (member === "name") return baseName(known.value);
+    if (member === "directoryname") {
+      const at = Math.max(
+        known.value.lastIndexOf("\\"),
+        known.value.lastIndexOf("/"),
+      );
+      return at > 0 ? known.value.slice(0, at) : "";
+    }
+    if (member === "extension") {
+      const name = baseName(known.value);
+      const dot = name.lastIndexOf(".");
+      return dot > 0 ? name.slice(dot) : "";
+    }
+    return known.value;
+  }
+  if (/^\$\{?env:/i.test(trimmed) || /^%[A-Za-z_]/.test(trimmed)) {
+    return literalCallArg(trimmed, psVars, envVars, workdir);
+  }
+  if (trimmed.includes("::")) {
+    const folded = normalizeStaticBuilders(trimmed, envVars, workdir);
+    if (folded !== trimmed) {
+      return strictLiteralExpr(folded, psVars, envVars, workdir);
+    }
+    return null;
+  }
+  if (
+    /^(?:[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)+\\)?join-path\b/i.test(
+      trimmed,
+    )
+  ) {
+    return literalCallArg(trimmed, psVars, envVars, workdir);
+  }
+  const parenMember = splitParenMember(trimmed);
+  if (parenMember && parenMember.end !== trimmed.length) return null;
+  if (parenMember) {
+    if (parenMember.member === null) {
+      return strictLiteralExpr(parenMember.core, psVars, envVars, workdir);
+    }
+    if (parenMember.member === "tostring") {
+      return strictLiteralExpr(parenMember.core, psVars, envVars, workdir);
+    }
+    return null;
+  }
+  if (/^-?\d+(\.\d+)?$/.test(trimmed)) return trimmed;
+  if (/^[^\s$@{}()[\];|&,+'"]+$/.test(trimmed) && /[\\/:.]/.test(trimmed)) {
+    return trimmed;
+  }
   return null;
 }
 
@@ -3069,13 +3399,18 @@ function normalizeStringConcat(
     );
     // A quoted literal glued to a path suffix or prefix is one
     // path token: the $env:SystemDrive expansion 'C:' followed
-    // by \app\update.msu, or -Path:'C:\app\update.msu'.
+    // by \app\update.msu, or -Path:'C:\app\update.msu'. The
+    // quoted part must start at a token boundary and hold one
+    // path, so two separate quoted strings in one wrapper
+    // command ($a='C:'; ri ($a + '\app\update.msu')) never join
+    // across the commands between them.
     joined = joined.replace(
-      /'([^']*)'([\\/][^\s'";|&()]*)/g,
-      (_whole, a: string, suffix: string) => `'${a}${suffix}'`,
+      /(^|[\s(=,;|&+])'([^';|&()+]*)'([\\/][^\s'";|&()]*)/g,
+      (_whole, boundary: string, a: string, suffix: string) =>
+        `${boundary}'${a}${suffix}'`,
     );
     joined = joined.replace(
-      /(^|[\s(=,;|&])([^\s'";|&()]*[\\/:])(['"])([^'"]*)\3/g,
+      /(^|[\s(=,;|&])([^\s'";|&()]*[\\/:])(['"])([^'";|&()]*)\3/g,
       (whole, boundary: string, prefix: string, _q: string, a: string) =>
         // A lone backslash before a quote is an escaped quote
         // inside a -Command string, not a path prefix.
@@ -3219,6 +3554,8 @@ function literalString(text: string): string | null {
 function literalItems(
   text: string,
   psVars: Map<string, PsVar>,
+  envVars?: Map<string, StageVar>,
+  workdir?: string,
 ): string[] | null {
   let inner = text.trim();
   const arrayWrap = inner.match(/^@\(([\s\S]*)\)$/);
@@ -3235,7 +3572,14 @@ function literalItems(
     const known = varRef?.[1] ? psVars.get(varRef[1].toLowerCase()) : undefined;
     if (known?.kind === "string") items.push(known.value);
     else if (known?.kind === "array") items.push(...known.items);
-    else return null;
+    else {
+      // A concatenation or builder item ($a + '\app\update.msu',
+      // (Resolve-Path 'C:\app\update.msu')) derives like the
+      // same expression in any other path position.
+      const derived = strictLiteralExpr(part, psVars, envVars, workdir);
+      if (derived === null) return null;
+      items.push(derived);
+    }
   }
   return items;
 }
@@ -3244,6 +3588,8 @@ function literalItems(
 function hashValue(
   text: string,
   psVars: Map<string, PsVar>,
+  envVars?: Map<string, StageVar>,
+  workdir?: string,
 ): PsHashValue | null {
   const trimmed = text.trim();
   if (/^\$true$/i.test(trimmed)) return true;
@@ -3255,7 +3601,9 @@ function hashValue(
     }
     return null;
   }
-  const items = literalItems(trimmed, psVars);
+  const derived = strictLiteralExpr(trimmed, psVars, envVars, workdir);
+  if (derived !== null) return derived;
+  const items = literalItems(trimmed, psVars, envVars, workdir);
   if (items !== null) {
     return items.length === 1 ? (items[0] ?? "") : items;
   }
@@ -3271,6 +3619,8 @@ function hashValue(
 function parseHashLiteral(
   text: string,
   psVars: Map<string, PsVar>,
+  envVars?: Map<string, StageVar>,
+  workdir?: string,
 ): PsVar | null {
   const match = text.trim().match(/^(?:\[ordered\]\s*)?@\{([\s\S]*)\}$/i);
   if (!match) return null;
@@ -3281,7 +3631,7 @@ function parseHashLiteral(
     );
     if (!entry) return { kind: "unknown" };
     const key = entry[2] ?? entry[3] ?? "";
-    const value = hashValue(entry[4] ?? "", psVars);
+    const value = hashValue(entry[4] ?? "", psVars, envVars, workdir);
     if (value === null) return { kind: "unknown" };
     for (const existing of [...entries.keys()]) {
       if (existing.toLowerCase() === key.toLowerCase()) {
@@ -3294,7 +3644,12 @@ function parseHashLiteral(
 }
 
 /** Classify an assignment right-hand side as a literal variable. */
-function literalVar(text: string, psVars: Map<string, PsVar>): PsVar | null {
+function literalVar(
+  text: string,
+  psVars: Map<string, PsVar>,
+  envVars?: Map<string, StageVar>,
+  workdir?: string,
+): PsVar | null {
   const trimmed = text.trim();
   // $t = [IO.File] records the type, so $t::Delete(...) analyzes
   // as the static call it runs.
@@ -3327,6 +3682,15 @@ function literalVar(text: string, psVars: Map<string, PsVar>): PsVar | null {
     const payload = call ? literalCallArg(call.args[0] ?? "", psVars) : null;
     return payload === null ? null : { kind: "scriptblock", body: payload };
   }
+  // $f = Get-Item env:SystemDrive records the environment value,
+  // so $f.Value in a later concat derives like $env:SystemDrive.
+  const envItem = trimmed.match(
+    /^(?:get-item|get-childitem|gi|gci)\s+(?:-(?:path|literalpath)\s+)?(['"]?)env:([A-Za-z_][A-Za-z0-9_()]*)\1$/i,
+  );
+  if (envItem?.[2]) {
+    const value = envValue(envVars, envItem[2]);
+    return value === null ? { kind: "unknown" } : { kind: "string", value };
+  }
   // $f = Get-Item 'C:\app\update.msu' (or a FileInfo of that path)
   // records the path, so a later $f.Delete() names that file.
   const itemPath =
@@ -3340,7 +3704,7 @@ function literalVar(text: string, psVars: Map<string, PsVar>): PsVar | null {
       /^new-object\s+(?:system\.)?io\s*\.\s*(?:fileinfo|directoryinfo)\s+(?:\(\s*)?(['"])([^'"]+)\1\s*\)?$/i,
     )?.[2];
   if (itemPath !== undefined) return { kind: "string", value: itemPath };
-  const hash = parseHashLiteral(trimmed, psVars);
+  const hash = parseHashLiteral(trimmed, psVars, envVars, workdir);
   if (hash) return hash;
   if (trimmed.startsWith("{")) {
     const block = extractBraced(trimmed, 0);
@@ -3354,7 +3718,14 @@ function literalVar(text: string, psVars: Map<string, PsVar>): PsVar | null {
     const known = psVars.get(varRef[1].toLowerCase());
     return known ? { ...known } : { kind: "unknown" };
   }
-  const items = literalItems(trimmed, psVars);
+  // A concatenation or builder right-hand side derives to its
+  // literal ($b = $a + '\app\update.msu', $a = (Resolve-Path
+  // 'C:\app\update.msu')). A bare word is a command invocation
+  // whose output cannot be derived.
+  const derived = strictLiteralExpr(trimmed, psVars, envVars, workdir);
+  if (derived !== null) return { kind: "string", value: derived };
+  if (/^[A-Za-z][A-Za-z0-9_-]*$/.test(trimmed)) return null;
+  const items = literalItems(trimmed, psVars, envVars, workdir);
   if (items !== null) {
     // A single quoted/bare literal is a string; a comma or @() form
     // is an array even with one item.
@@ -3389,6 +3760,8 @@ function literalVar(text: string, psVars: Map<string, PsVar>): PsVar | null {
 function recordPsAssignment(
   segment: string,
   psVars: Map<string, PsVar>,
+  envVars?: Map<string, StageVar>,
+  workdir?: string,
 ): string | null | undefined {
   const method = segment.match(
     /^\s*\$([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*(add|remove|clear)\s*\(([\s\S]*)\)\s*$/i,
@@ -3440,7 +3813,7 @@ function recordPsAssignment(
     const name = member[1].toLowerCase();
     const key = member[2] ?? member[4] ?? null;
     const index = member[5] !== undefined ? Number(member[5]) : null;
-    const value = hashValue(member[7] ?? "", psVars);
+    const value = hashValue(member[7] ?? "", psVars, envVars, workdir);
     const known = psVars.get(name);
     if (value !== null && member[6] === "=") {
       if (known?.kind === "hash" && key !== null) {
@@ -3472,7 +3845,7 @@ function recordPsAssignment(
   }
   const name = plain[1].toLowerCase();
   const rhs = plain[3] ?? "";
-  const literal = literalVar(rhs, psVars);
+  const literal = literalVar(rhs, psVars, envVars, workdir);
   if (plain[2] === "+=") {
     const known = psVars.get(name);
     if (known?.kind === "array" && literal?.kind === "array") {
@@ -4482,6 +4855,282 @@ function processScriptBlockCreate(
 }
 
 /**
+ * A segment that only reads: [IO.File]::Exists / ReadAllText and
+ * friends, Test-Path, or a bare Get-Item / Resolve-Path /
+ * Get-Location listing, optionally assigned. An underivable
+ * builder or variable inside such a segment writes nothing, so
+ * it does not block a safe verdict.
+ */
+function isReadOnlySegment(segment: string): boolean {
+  const trimmed = segment.trim();
+  if (
+    /^(\$[A-Za-z_][A-Za-z0-9_]*\s*=\s*)?\[\s*(?:system\.)?io\s*\.\s*(?:file|directory)\s*\]\s*::\s*(?:exists|readalltext|readalllines|readallbytes|openread|opentext|getattributes|getlastwritetime|getcreationtime)\s*\(/i.test(
+      trimmed,
+    )
+  ) {
+    return true;
+  }
+  return /^(?:test-path|get-item|get-childitem|gi|gci|resolve-path|get-location|get-content|gc|cat|type|ls|dir)\b/i.test(
+    trimmed,
+  );
+}
+
+/**
+ * A variable reference outside single quotes that substitution
+ * could not derive (an unknown prefix variable, $PWD with no
+ * known WORKDIR, a member of an underivable value). In a segment
+ * touching the patch state such a reference may name any file.
+ */
+function hasUnknownPsVar(segment: string): boolean {
+  const withoutSingleQuoted = segment.replace(/'[^']*'/g, "''");
+  for (const match of withoutSingleQuoted.matchAll(
+    /\$(?:\{)?([A-Za-z_][A-Za-z0-9_]*)/g,
+  )) {
+    const name = (match[1] ?? "").toLowerCase();
+    if (name === "null" || name === "true" || name === "false") continue;
+    const after =
+      withoutSingleQuoted[(match.index ?? 0) + match[0].length] ?? "";
+    if (after === ":") continue;
+    return true;
+  }
+  return false;
+}
+
+/**
+ * The value a function or scriptblock returns when invoked in
+ * expression position: function p { 'C:\app\update.msu' } used as
+ * ri (p) deletes that path, and the $env: form derives the same
+ * way. Statements before the returned expression run for their
+ * side effects in a cloned variable scope. Null when the return
+ * value cannot be derived; the caller blocks a safe verdict in a
+ * segment touching the patch state.
+ */
+function evaluateFunctionReturn(
+  state: StageState,
+  fn: PsFunction,
+  argTokens: string[],
+  ctx: SegmentContext,
+): string | null {
+  if ((ctx.callDepth ?? 0) >= 10) return null;
+  const workdir = state.workdirUnknown ? undefined : state.workdir || undefined;
+  const psVars = new Map(ctx.psVars ?? new Map<string, PsVar>());
+  const body = bindPsFunction(fn, argTokens, psVars);
+  const { segments } = splitCommandsWithOps(body);
+  if (segments.length === 0) return null;
+  const last = (segments[segments.length - 1] ?? "").trim();
+  const returnMatch = last.match(/^return(?:\s+([\s\S]*))?$/i);
+  const expr = returnMatch ? (returnMatch[1] ?? "") : last;
+  const preceding = segments.slice(0, -1);
+  if (preceding.length > 0) {
+    processChain(state, preceding.join(" ; "), {
+      ...ctx,
+      psVars,
+      callDepth: (ctx.callDepth ?? 0) + 1,
+      pipelineValues: undefined,
+    });
+  }
+  if (expr.trim() === "") return null;
+  const innerCtx: SegmentContext = {
+    ...ctx,
+    psVars,
+    callDepth: (ctx.callDepth ?? 0) + 1,
+    pipelineValues: undefined,
+  };
+  const folded = foldBuilderExpressions(state, expr, innerCtx);
+  if (folded.opaque) return null;
+  const derived = strictLiteralExpr(folded.text, psVars, state.vars, workdir);
+  if (derived !== null) return derived;
+  // A bare call to another defined function returns its value.
+  const call = folded.text
+    .trim()
+    .match(/^(?:[&.]\s*)?([A-Za-z][A-Za-z0-9_-]*)([\s\S]*)$/);
+  const callee = call?.[1]
+    ? ctx.psFunctions?.get(call[1].toLowerCase())
+    : undefined;
+  if (callee !== undefined) {
+    return evaluateFunctionReturn(
+      state,
+      callee,
+      splitArgTokens(call?.[2] ?? ""),
+      innerCtx,
+    );
+  }
+  return null;
+}
+
+/**
+ * Fold builder expressions in a segment to the quoted literal
+ * they return: (Resolve-Path 'C:\app\update.msu'),
+ * ((Get-Item env:SystemDrive).Value + '\app\update.msu'),
+ * ((Get-Location).Path + '\update.msu'), $PWD.Path, and a defined
+ * function invoked in expression position, ri (p). A builder
+ * whose value cannot be derived is left in place and reported
+ * opaque; the caller blocks a safe verdict when the segment
+ * touches the patch state, exactly as for an unresolved static
+ * builder. Quoted text is left alone, except a $(...)
+ * subexpression inside a double-quoted string, which executes.
+ */
+function foldBuilderExpressions(
+  state: StageState,
+  segment: string,
+  ctx: SegmentContext,
+): { text: string; opaque: boolean } {
+  const psVars = ctx.psVars ?? new Map<string, PsVar>();
+  const psFunctions = ctx.psFunctions ?? new Map<string, PsFunction>();
+  const workdir = state.workdirUnknown ? undefined : state.workdir || undefined;
+  let opaque = false;
+  const quoteLiteral = (value: string): string =>
+    "'" + value.replace(/'/g, "''") + "'";
+
+  const evaluateInner = (inner: string): string | null | undefined => {
+    // Undefined: not a builder expression at all. Null: a builder
+    // whose returned value cannot be derived.
+    const trimmed = inner.trim();
+    const scriptBlock = trimmed.match(/^&\s*\{([\s\S]*)\}\s*([\s\S]*)$/);
+    if (scriptBlock?.[1] !== undefined) {
+      return evaluateFunctionReturn(
+        state,
+        extractPsFunction(scriptBlock[1], undefined, psVars),
+        splitArgTokens(scriptBlock[2] ?? ""),
+        ctx,
+      );
+    }
+    const call = trimmed.match(
+      /^(?:[&.]\s*)?([A-Za-z][A-Za-z0-9_-]*)([\s\S]*)$/,
+    );
+    const fn = call?.[1] ? psFunctions.get(call[1].toLowerCase()) : undefined;
+    if (fn !== undefined) {
+      return evaluateFunctionReturn(
+        state,
+        fn,
+        splitArgTokens(call?.[2] ?? ""),
+        ctx,
+      );
+    }
+    if (
+      /^(?:resolve-path|get-location|get-item|get-childitem|gi|gci)\b/i.test(
+        trimmed,
+      )
+    ) {
+      return deriveBuilderExpression(trimmed, psVars, state.vars, workdir);
+    }
+    return undefined;
+  };
+
+  // An assignment whose right-hand side is a bare builder or
+  // function call: $a = p, $a = Resolve-Path 'C:\app\update.msu',
+  // $a = Get-Location. Folding it records the returned literal
+  // as the variable value, like the parenthesized form.
+  const assignment = segment.match(
+    /^(\s*\$[A-Za-z_][A-Za-z0-9_]*\s*\+?=\s*)([\s\S]+)$/,
+  );
+  if (assignment?.[1] && assignment[2]) {
+    const rhs = assignment[2].trim();
+    if (!rhs.startsWith("(") && !rhs.startsWith("{") && !rhs.startsWith("@")) {
+      const value = evaluateInner(rhs);
+      if (value !== undefined) {
+        if (value === null) {
+          opaque = true;
+        } else {
+          return { text: assignment[1] + quoteLiteral(value), opaque };
+        }
+      }
+    }
+  }
+
+  let out = "";
+  let i = 0;
+  while (i < segment.length) {
+    const ch = segment[i] ?? "";
+    if (ch === "'") {
+      const end = segment.indexOf("'", i + 1);
+      const stop = end < 0 ? segment.length : end + 1;
+      out += segment.slice(i, stop);
+      i = stop;
+      continue;
+    }
+    if (ch === '"') {
+      // Copy the double-quoted string, folding any $(...) builder
+      // subexpression inside it to the value it returns.
+      let j = i + 1;
+      let copied = '"';
+      while (j < segment.length && segment[j] !== '"') {
+        if (segment.startsWith("$(", j)) {
+          const group = splitParenMember(segment.slice(j + 1));
+          if (group && group.member === null) {
+            const value = evaluateInner(group.core);
+            if (value !== undefined) {
+              if (value === null) opaque = true;
+              else copied += value;
+              j += 1 + group.end;
+              continue;
+            }
+          }
+        }
+        copied += segment[j] ?? "";
+        j += 1;
+      }
+      copied += j < segment.length ? '"' : "";
+      out += copied;
+      i = j + 1;
+      continue;
+    }
+    if (ch === "$" && /^\$(?:\{pwd\}|pwd\b)/i.test(segment.slice(i))) {
+      const pwdMatch = segment
+        .slice(i)
+        .match(/^\$(?:\{pwd\}|pwd)(?:\s*\.\s*(?:path|providerpath))?/i);
+      if (pwdMatch) {
+        if (workdir) out += quoteLiteral(workdir);
+        else {
+          opaque = true;
+          out += pwdMatch[0];
+        }
+        i += pwdMatch[0].length;
+        continue;
+      }
+    }
+    if (ch === "(") {
+      const group = splitParenMember(segment.slice(i));
+      if (group) {
+        const whole = segment.slice(i, i + group.end);
+        let value = evaluateInner(group.core);
+        if (value !== undefined && group.member !== null) {
+          // A member on a builder result: (Resolve-Path ...).Path
+          // and (Get-Item env:X).Value derive through the builder
+          // expression as a whole; a function return only keeps
+          // its string form.
+          const viaBuilder = deriveBuilderExpression(
+            whole,
+            psVars,
+            state.vars,
+            workdir,
+          );
+          value =
+            viaBuilder !== null
+              ? viaBuilder
+              : group.member === "tostring"
+                ? value
+                : null;
+        }
+        if (value !== undefined) {
+          if (value === null) {
+            opaque = true;
+            out += whole;
+          } else {
+            out += quoteLiteral(value);
+          }
+          i += whole.length;
+          continue;
+        }
+      }
+    }
+    out += ch;
+    i += 1;
+  }
+  return { text: out, opaque };
+}
+
+/**
  * Process one command segment against the stage net state, in order:
  * file writes update bindings, an uninstall negates an earlier install
  * of the same KB (or every install when its target is unidentifiable),
@@ -4695,7 +5344,38 @@ function processSegment(
       return;
     }
   }
-  const assignment = recordPsAssignment(segment, psVars);
+  // Builder expressions fold to the literal they return before
+  // assignment recording and verb analysis: ri (Resolve-Path
+  // 'C:\app\update.msu'), ri ((Get-Item env:SystemDrive).Value +
+  // '\app\update.msu'), ri ((Get-Location).Path + '\update.msu')
+  // and ri (p) for a defined function p all name that path. A
+  // builder that cannot be derived blocks a safe verdict in a
+  // segment touching the patch state; a read-only segment
+  // ([IO.File]::Exists over an underivable builder) writes
+  // nothing and does not.
+  const foldedBuilders = foldBuilderExpressions(state, segment, ctx);
+  segment = foldedBuilders.text;
+  if (
+    foldedBuilders.opaque &&
+    !isReadOnlySegment(segment) &&
+    (KNOWN_PATCH_VERB.test(segment) ||
+      /\/uninstall\b|\/kb:|\.(msu|cab)\b|\bKB\d{7}\b/i.test(segment))
+  ) {
+    markOpaque(state);
+    return;
+  }
+  segment = normalizeStringConcat(
+    segment,
+    state.vars,
+    psVars,
+    state.workdirUnknown ? undefined : state.workdir || undefined,
+  );
+  const assignment = recordPsAssignment(
+    segment,
+    psVars,
+    state.vars,
+    state.workdirUnknown ? undefined : state.workdir || undefined,
+  );
   if (assignment === null) return;
   if (assignment !== undefined) {
     if ((ctx.encodedDepth ?? 0) >= 10) {
@@ -4714,6 +5394,29 @@ function processSegment(
   // elsewhere and keeps a bound file proven, while the same form
   // naming the bound file deletes it. A member access ($f.Delete())
   // keeps the variable form for the .NET receiver handling.
+  segment = segment.replace(
+    /\$([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*(value|fullname|path|providerpath|name|directoryname|extension)\b/gi,
+    (whole, name: string, member: string) => {
+      const known = psVars.get(name.toLowerCase());
+      if (known?.kind !== "string") return whole;
+      const kind = member.toLowerCase();
+      const value =
+        kind === "name"
+          ? baseName(known.value)
+          : kind === "directoryname"
+            ? known.value.slice(
+                0,
+                Math.max(
+                  known.value.lastIndexOf("\\"),
+                  known.value.lastIndexOf("/"),
+                ),
+              )
+            : kind === "extension"
+              ? (baseName(known.value).match(/\.[^.]*$/)?.[0] ?? "")
+              : known.value;
+      return "'" + value.replace(/'/g, "''") + "'";
+    },
+  );
   segment = segment.replace(
     /\$([A-Za-z_][A-Za-z0-9_]*)\b(?!\s*[.:[])/g,
     (whole, name: string) => {
@@ -4735,6 +5438,34 @@ function processSegment(
     return;
   }
   segment = splat.text;
+  // Substitution can complete a concatenation or a builder
+  // argument (a prefix held in a variable, ri ($a +
+  // '\app\update.msu') with $a='C:'), so fold and join again:
+  // the derived path lands in the same position as the inline
+  // form, in every path position.
+  segment = normalizeStringConcat(
+    segment,
+    state.vars,
+    psVars,
+    state.workdirUnknown ? undefined : state.workdir || undefined,
+  );
+  const refoldedBuilders = foldBuilderExpressions(state, segment, ctx);
+  segment = refoldedBuilders.text;
+  if (
+    refoldedBuilders.opaque &&
+    !isReadOnlySegment(segment) &&
+    (KNOWN_PATCH_VERB.test(segment) ||
+      /\/uninstall\b|\/kb:|\.(msu|cab)\b|\bKB\d{7}\b/i.test(segment))
+  ) {
+    markOpaque(state);
+    return;
+  }
+  segment = normalizeStringConcat(
+    segment,
+    state.vars,
+    psVars,
+    state.workdirUnknown ? undefined : state.workdir || undefined,
+  );
 
   // An alias defined earlier in this process runs its target verb:
   // rewrite the invocation to that verb so every later check sees
@@ -4783,6 +5514,7 @@ function processSegment(
       ) ||
       /\$\{?env:[A-Za-z_]/i.test(segment) ||
       /%[A-Za-z_][A-Za-z0-9_()]*%/.test(segment)) &&
+    !isReadOnlySegment(segment) &&
     (KNOWN_PATCH_VERB.test(segment) ||
       /\/uninstall\b|\/kb:|\.(msu|cab)\b|\bKB\d{7}\b/i.test(segment))
   ) {
@@ -4797,6 +5529,21 @@ function processSegment(
   if (processBase64Payloads(state, segment, ctx)) return;
   if (processInvokeExpression(state, segment, ctx)) return;
   if (processScriptBlocks(state, segment, ctx)) return;
+
+  // A variable that could not be derived in a segment touching
+  // the patch state may name any file (an unknown prefix held in
+  // a variable, ri ($a + '\app\update.msu') with $a underivable):
+  // opaque, never a silent pass. A read-only segment writes
+  // nothing and does not block a safe verdict.
+  if (
+    !isReadOnlySegment(segment) &&
+    hasUnknownPsVar(segment) &&
+    (KNOWN_PATCH_VERB.test(segment) ||
+      /\/uninstall\b|\/kb:|\.(msu|cab)\b|\bKB\d{7}\b/i.test(segment))
+  ) {
+    markOpaque(state);
+    return;
+  }
 
   // A command invoked through a variable, a parenthesized
   // expression that did not resolve to a literal verb, or a

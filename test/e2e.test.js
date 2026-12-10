@@ -998,3 +998,69 @@ test("env concat and Environment builder traps exit 1", () => {
     assert.equal(JSON.parse(r.stdout).overall, "PATCHED", name);
   }
 });
+
+test("prefix variable and builder return traps exit 1", () => {
+  const sc =
+    "FROM mcr.microsoft.com/windows/servercore/iis:windowsservercore-ltsc2022\n";
+  const bound = "COPY KB5137287.msu C:\\app\\update.msu\n";
+  const install = "RUN wusa.exe C:\\app\\update.msu /quiet\n";
+  const ps = (inner) => `RUN powershell -Command "${inner}"\n`;
+  const cases = {
+    "prefix env SystemDrive": ps(
+      "$a=$env:SystemDrive; ri ($a + '\\app\\update.msu')",
+    ),
+    "prefix env windir": ps(
+      "$a=$env:windir; ri ($a + '\\..\\app\\update.msu')",
+    ),
+    "prefix two hop": ps(
+      "$a=$env:SystemDrive; $b=$a; ri ($b + '\\app\\update.msu')",
+    ),
+    "prefix literal": ps("$a='C:'; ri ($a + '\\app\\update.msu')"),
+    "prefix GetFolderPath": ps(
+      "$a=[Environment]::GetFolderPath('Windows'); ri ($a + '\\..\\app\\update.msu')",
+    ),
+    "prefix SystemDirectory": ps(
+      "$a=[Environment]::SystemDirectory; ri ($a + '\\..\\..\\app\\update.msu')",
+    ),
+    "function return": ps("function p { 'C:\\app\\update.msu' }; ri (p)"),
+    "function return env": ps(
+      "function p { $env:SystemDrive + '\\app\\update.msu' }; ri (p)",
+    ),
+    "Resolve-Path": ps("ri (Resolve-Path 'C:\\app\\update.msu')"),
+    "Resolve-Path env concat": ps(
+      "ri (Resolve-Path ($env:SystemDrive + '\\app\\update.msu'))",
+    ),
+    "Get-Item env value": ps(
+      "ri ((Get-Item env:SystemDrive).Value + '\\app\\update.msu')",
+    ),
+    "Get-ChildItem env value": ps(
+      "ri ((Get-ChildItem env:SystemDrive).Value + '\\app\\update.msu')",
+    ),
+    "Get-Location path": ps("ri ((Get-Location).Path + '\\update.msu')"),
+  };
+  for (const [name, line] of Object.entries(cases)) {
+    const dir = tempTree({ Dockerfile: sc + bound + line + install });
+    const r = run(["scan", dir, "--json"]);
+    assert.equal(r.code, 1, name);
+    assert.equal(JSON.parse(r.stdout).overall, "AT-RISK", name);
+  }
+  const controls = {
+    "prefix elsewhere": ps("$a='C:'; ri ($a + '\\other\\x.msu')"),
+    "function return elsewhere": ps(
+      "function p { 'C:\\other\\x.msu' }; ri (p)",
+    ),
+    "Resolve-Path elsewhere": ps("ri (Resolve-Path 'C:\\other\\x.msu')"),
+    "Get-Item env elsewhere": ps(
+      "ri ((Get-Item env:SystemDrive).Value + '\\other\\x.msu')",
+    ),
+    "read-only Exists underivable": ps(
+      "[IO.File]::Exists($env:Whatever + '\\app\\update.msu')",
+    ),
+  };
+  for (const [name, line] of Object.entries(controls)) {
+    const dir = tempTree({ Dockerfile: sc + bound + line + install });
+    const r = run(["scan", dir, "--json"]);
+    assert.equal(r.code, 0, name);
+    assert.equal(JSON.parse(r.stdout).overall, "PATCHED", name);
+  }
+});
