@@ -89,10 +89,13 @@ inherited stage alias) is AT-RISK, while removing a different KB
 does not negate it and reinstalling the exact KB restores PATCHED. A
 downloaded or copied package file only counts while it is still bound
 to that KB: if a later COPY, download (including a .NET WebClient
-`DownloadFile`), archive extraction (including `7z x -o<dest>`) or
-`expand.exe` decompression overwrites the file, the binding is gone,
-and a directory COPY or ADD deletes every binding under its
-destination directory. ARG and ENV literals declared in the stage
+`DownloadFile` and `Start-BitsTransfer` in named or positional form,
+including a directory destination), archive extraction (including
+`7z x -o<dest>`), `expand.exe` decompression, or a `ren`/`rename` of
+the file or its directory overwrites or moves the file, the binding
+is gone, and a directory COPY or ADD deletes every binding under its
+destination directory. Uninstalling through `wmic qfe ... call
+uninstall` negates the exact KB, like `wusa /uninstall`. ARG and ENV literals declared in the stage
 are substituted when a COPY/ADD destination, WORKDIR or RUN path is
 judged, so `COPY evil/ ${APP}/` with `ARG APP=C:\app` deletes the
 bindings under `C:\app`; when ENV and ARG share a name the ENV value
@@ -105,8 +108,11 @@ and a heredoc that cannot be analyzed (unterminated, or run by a
 non-shell interpreter) blocks a safe verdict; an install inside a
 heredoc is never positive evidence. A PowerShell `-EncodedCommand`
 (including `-enc`, `-e` and `-ec`) is decoded from base64 UTF-16LE
-and analyzed as a normal command, and a payload that cannot be
-decoded blocks a safe verdict. An
+and analyzed as a normal command, as is an `iex`/`Invoke-Expression`
+over a `FromBase64String` payload or a literal string, and a verb
+built by string concatenation (for example `& ('wu'+'sa.exe')`) runs
+as the joined command. A payload that cannot be decoded, or an
+opaque command invoked through a variable, blocks a safe verdict. An
 error-masked install (for example `wusa ... || exit 0`) or a
 conditional install (for example gated on
 `if exist`) is not positive evidence, because the build can succeed

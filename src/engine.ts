@@ -78,7 +78,7 @@ const INSTALL_VERB =
   /\b(wusa(\.exe)?|dism(\.exe)?\b[^&|;]*\/add-package|add-windowspackage|install-windowsupdate|start-process)\b/i;
 const ECHO_TOKEN = /\b(echo|write-host|write-output|printf)\b/i;
 const UNINSTALL_TOKEN =
-  /(\bwusa(\.exe)?\b[^&|;]*\/uninstall\b|\bdism(\.exe)?\b[^&|;]*\/remove-package\b|remove-windowspackage)/i;
+  /(\bwusa(\.exe)?\b[^&|;]*\/uninstall\b|\bdism(\.exe)?\b[^&|;]*\/remove-package\b|remove-windowspackage|\bwmic(\.exe)?\b[^&|;]*\bqfe\b[^&|;]*\bcall\s+uninstall\b)/i;
 const CLASSIC_TOKEN =
   /Web-Asp-Net|IIS-ASPNET|aspnet_regiis|System\.Web|NET-Framework-45-ASPNET|AspNet45/i;
 
@@ -115,9 +115,11 @@ export interface DockerfileStage {
    */
   heredocUnproven: boolean;
   /**
-   * A PowerShell -EncodedCommand in this stage could not be decoded
-   * (missing or malformed base64 UTF-16LE payload), so a safe
-   * verdict for the shipped stage is unproven, exactly like an
+   * An opaque PowerShell command in this stage could not be decoded
+   * or analyzed (a missing or malformed -EncodedCommand payload, an
+   * Invoke-Expression over base64 or a non-literal value, or a verb
+   * built by string concatenation that cannot be resolved), so a
+   * safe verdict for the shipped stage is unproven, exactly like an
    * unanalyzable heredoc.
    */
   opaqueUnproven: boolean;
@@ -579,6 +581,185 @@ function packageFilesIn(text: string): string[] {
 }
 
 /**
+ * Start-BitsTransfer downloads Source onto Destination; both are
+ * positional parameters (0 and 1) as well as named ones, and any
+ * unambiguous parameter-name prefix is accepted. A destination that
+ * is a directory (trailing slash or extensionless) receives the
+ * source file name inside it, so every binding under it is gone,
+ * like an archive extract. A destination that cannot be parsed may
+ * land anywhere, so every binding is deleted.
+ */
+function processBitsTransfer(
+  state: StageState,
+  segment: string,
+  writeUnproven: boolean,
+): boolean {
+  const verb = segment.match(/\bstart-bitstransfer\b/i);
+  if (!verb || verb.index === undefined) return false;
+  const tokens = tokenize(segment.slice(verb.index + verb[0].length));
+  const valueParams = [
+    "source",
+    "destination",
+    "description",
+    "displayname",
+    "priority",
+    "transfertype",
+    "credential",
+    "proxyusage",
+    "proxylist",
+    "proxycredential",
+    "authentication",
+    "transferpolicy",
+    "retryinterval",
+    "retrytimeout",
+    "notifycmdline",
+    "customheaders",
+  ];
+  const switchParams = ["asynchronous"];
+  let source: string | null = null;
+  let destination: string | null = null;
+  const positional: string[] = [];
+  let unparseable = false;
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i] ?? "";
+    const flag = token.match(/^-([A-Za-z]+)(?:[:=]([\s\S]*))?$/);
+    if (!flag?.[1]) {
+      positional.push(token);
+      continue;
+    }
+    const name = flag[1].toLowerCase();
+    const matches = [...valueParams, ...switchParams].filter((p) =>
+      p.startsWith(name),
+    );
+    if (matches.length !== 1) {
+      // Unknown or ambiguous parameter: the destination cannot be
+      // proven from this command line.
+      unparseable = true;
+      break;
+    }
+    const param = matches[0] ?? "";
+    if (switchParams.includes(param)) continue;
+    let value = flag[2];
+    if (value === undefined || value === "") {
+      value = tokens[i + 1];
+      if (value === undefined || value.startsWith("-")) {
+        unparseable = true;
+        break;
+      }
+      i += 1;
+    }
+    if (param === "source") source = value;
+    else if (param === "destination") destination = value;
+  }
+  for (const extra of positional) {
+    if (source === null) source = extra;
+    else if (destination === null) destination = extra;
+    else unparseable = true;
+  }
+  if (unparseable || destination === null || destination === "") {
+    clearAllBindings(state);
+    return true;
+  }
+  const kb = writeUnproven || source === null ? null : kbInText(source);
+  for (const dest of destination.split(",").filter((d) => d !== "")) {
+    if (/[\\/]$/.test(dest) || dest === "." || !baseName(dest).includes(".")) {
+      // Directory destination: the downloaded file lands inside it
+      // under the source name; no binding under it stays proven.
+      clearBindingsUnder(state, dest);
+      const file = source === null ? "" : baseName(source);
+      if (kb && file.includes(".")) {
+        setBinding(state, dest.replace(/[\\/]?$/, "/") + file, kb);
+      }
+    } else {
+      setBinding(state, dest, kb);
+    }
+  }
+  return true;
+}
+
+/**
+ * ren/rename (cmd, and the PowerShell Rename-Item alias) renames a
+ * file or directory in place: the bound file is no longer at its
+ * old path, so its binding is gone, exactly like del. Renaming a
+ * bound file to a plain new name rebinds it at the sibling path;
+ * renaming a directory deletes every binding under the old path.
+ */
+function processRen(state: StageState, segment: string): boolean {
+  const verb = segment.match(/(?:^|[\s({;=])(ren|rename)(?=\s)/i);
+  if (!verb || verb.index === undefined) return false;
+  const tokens = tokenize(segment.slice(verb.index + verb[0].length)).slice(0);
+  let source: string | null = null;
+  let newName: string | null = null;
+  const positional: string[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i] ?? "";
+    const flag = token.match(/^-([A-Za-z]+)(?:[:=]([\s\S]*))?$/);
+    if (flag?.[1]) {
+      const name = flag[1].toLowerCase();
+      const params = [
+        "path",
+        "literalpath",
+        "newname",
+        "force",
+        "passthru",
+        "confirm",
+        "whatif",
+        "credential",
+      ];
+      const matches = params.filter((p) => p.startsWith(name));
+      const param = matches.length === 1 ? (matches[0] ?? "") : "";
+      const isPath = param === "path" || param === "literalpath";
+      const isNewName = param === "newname";
+      if (!isPath && !isNewName) continue;
+      let value = flag[2];
+      if (value === undefined || value === "") {
+        value = tokens[i + 1];
+        if (value === undefined) break;
+        i += 1;
+      }
+      if (isPath) source = value;
+      else newName = value;
+      continue;
+    }
+    if (/^\/[a-z?]+$/i.test(token)) continue;
+    positional.push(token);
+  }
+  if (source === null) {
+    source = positional[0] ?? null;
+    if (newName === null) newName = positional[1] ?? null;
+  } else if (newName === null) {
+    newName = positional[0] ?? null;
+  }
+  if (source === null || source === "") {
+    clearAllBindings(state);
+    return true;
+  }
+  if (/[*?]/.test(source)) {
+    const dirPart = source.replace(/[\\/][^\\/]*[*?][^\\/]*$/, "");
+    clearBindingsUnder(state, dirPart === source ? "" : dirPart);
+    return true;
+  }
+  const kb = lookupBinding(state, source);
+  clearBindingsUnder(state, source);
+  if (
+    kb &&
+    newName !== null &&
+    newName !== "" &&
+    !/[\\/]/.test(newName) &&
+    baseName(source).includes(".")
+  ) {
+    const dir = source.replace(/[\\/][^\\/]*$/, "");
+    const target = dir === source ? newName : dir + "/" + newName;
+    setBinding(state, target, kb);
+    // Renaming the bound file itself is not an overwrite loss.
+    state.stage.overwrittenKbs = state.stage.overwrittenKbs.filter(
+      (k) => k !== kb,
+    );
+  }
+  return true;
+}
+
+/**
  * If a segment writes a file (download, copy/move, delete, content
  * write, redirection), update bindings accordingly and report whether
  * the segment was fully handled as a write. Overwriting a bound file
@@ -594,6 +775,18 @@ function processFileWrite(
   // Redirection writes the target file, whatever the producer was.
   const redirect = segment.match(/(?:^|\s)>>?\s*["']?([^\s"';|&]+)/);
   const isEcho = ECHO_TOKEN.test(segment);
+
+  // Echo narration writes nothing but its redirection target: a
+  // download or rename verb mentioned in echoed text never runs.
+  if (/^\s*(echo|write-host|write-output|printf)\b/i.test(segment)) {
+    if (redirect?.[1] && !/^\d+$/.test(redirect[1])) {
+      setBinding(state, redirect[1], null);
+    }
+    return true;
+  }
+
+  if (processBitsTransfer(state, segment, writeUnproven)) return true;
+  if (processRen(state, segment)) return true;
 
   // .NET WebClient download: DownloadFile(source, destination) is
   // the classic Windows idiom; the destination is the second
@@ -1027,6 +1220,142 @@ function decodeEncodedCommand(payload: string | null): string | null {
 }
 
 /**
+ * Join quoted string concatenation ('wu' + 'sa.exe') into one
+ * literal, repeatedly, so a verb or payload built by concatenation
+ * is analyzed as the command it actually runs.
+ */
+function normalizeStringConcat(segment: string): string {
+  let out = segment;
+  for (let i = 0; i < 10; i++) {
+    const joined = out.replace(
+      /(['"])([^'"]*)\1\s*\+\s*(['"])([^'"]*)\3/g,
+      (_whole, _q1: string, a: string, _q2: string, b: string) => `'${a}${b}'`,
+    );
+    if (joined === out) break;
+    out = joined;
+  }
+  return out;
+}
+
+/** Strict base64 decode to printable ASCII text, or null. */
+function decodeBase64Text(
+  payload: string,
+  encoding: "utf16le" | "utf8",
+): string | null {
+  if (encoding === "utf16le") return decodeEncodedCommand(payload);
+  const compact = payload.replace(/\s+/g, "");
+  if (compact === "" || hasUnresolvedVar(compact)) return null;
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(compact)) return null;
+  const padded = compact + "=".repeat((4 - (compact.length % 4)) % 4);
+  const bytes = Buffer.from(padded, "base64");
+  if (bytes.length === 0) return null;
+  const text = bytes.toString("utf8");
+  if (!/^[\t\r\n\x20-\x7e\ufeff]*$/.test(text)) return null;
+  const roundTrip = Buffer.from(text, "utf8")
+    .toString("base64")
+    .replace(/=+$/, "");
+  if (roundTrip !== compact.replace(/=+$/, "")) return null;
+  return text.replace(/^\ufeff/, "");
+}
+
+function markOpaque(state: StageState): void {
+  state.stage.opaqueUnproven = true;
+  clearAllBindings(state);
+}
+
+/**
+ * A FromBase64String payload that reaches execution (typically
+ * iex ([Text.Encoding]::Unicode.GetString(
+ * [Convert]::FromBase64String('...')))) is decoded and analyzed
+ * as a normal PowerShell command, like -EncodedCommand. A payload
+ * that is not a literal, cannot be decoded, or decodes ambiguously
+ * is opaque and blocks a safe verdict instead of guessing.
+ * Returns true when the segment carried such a payload.
+ */
+function processBase64Payloads(
+  state: StageState,
+  segment: string,
+  ctx: SegmentContext,
+): boolean {
+  const occurrences = [...segment.matchAll(/frombase64string\s*\(/gi)];
+  if (occurrences.length === 0) return false;
+  const literals = [
+    ...segment.matchAll(/frombase64string\s*\(\s*(['"])([^'"]*)\1\s*\)/gi),
+  ];
+  if (literals.length !== occurrences.length) {
+    markOpaque(state);
+    return true;
+  }
+  for (const literal of literals) {
+    const payload = literal[2] ?? "";
+    const before = segment.slice(0, literal.index ?? 0);
+    const hint = [...before.matchAll(/(unicode|utf-?16|utf-?8|ascii)/gi)]
+      .pop()?.[1]
+      ?.toLowerCase();
+    let decoded: string | null;
+    if ((ctx.encodedDepth ?? 0) >= 5) {
+      decoded = null;
+    } else if (hint === "unicode" || hint?.startsWith("utf1")) {
+      decoded = decodeBase64Text(payload, "utf16le");
+    } else if (hint !== undefined) {
+      decoded = decodeBase64Text(payload, "utf8");
+    } else {
+      const utf16 = decodeBase64Text(payload, "utf16le");
+      const utf8 = decodeBase64Text(payload, "utf8");
+      decoded =
+        utf16 !== null && utf8 !== null && utf16 !== utf8
+          ? null
+          : (utf16 ?? utf8);
+    }
+    if (decoded === null) {
+      markOpaque(state);
+    } else if (decoded.trim() !== "") {
+      processChain(state, decoded.replace(/\r?\n/g, " ; "), {
+        ...ctx,
+        shell: "powershell",
+        encodedDepth: (ctx.encodedDepth ?? 0) + 1,
+      });
+    }
+  }
+  return true;
+}
+
+/**
+ * Invoke-Expression / iex over a literal string or scriptblock is
+ * analyzed as the command it runs. Over anything else (a variable,
+ * downloaded content, a file read) the payload is opaque and blocks
+ * a safe verdict. Returns true when the segment was an iex.
+ */
+function processInvokeExpression(
+  state: StageState,
+  segment: string,
+  ctx: SegmentContext,
+): boolean {
+  const verb = segment.match(
+    /(?:^|[\s({;|&=])(iex|invoke-expression)(?=[\s(]|$)/i,
+  );
+  if (!verb || verb.index === undefined) return false;
+  const rest = segment.slice(verb.index + verb[0].length).trim();
+  const literal =
+    rest.match(/^(?:-command[:\s]\s*)?(['"])([\s\S]*)\1\s*$/i) ??
+    rest.match(/^\((['"])([\s\S]*)\1\)\s*$/) ??
+    rest.match(/^\{([\s\S]*)\}\s*$/);
+  const inner = literal?.[2] ?? literal?.[1];
+  if (inner === undefined || (ctx.encodedDepth ?? 0) >= 5) {
+    markOpaque(state);
+    return true;
+  }
+  if (inner.trim() !== "") {
+    processChain(state, inner.replace(/\r?\n/g, " ; "), {
+      ...ctx,
+      shell: "powershell",
+      encodedDepth: (ctx.encodedDepth ?? 0) + 1,
+    });
+  }
+  return true;
+}
+
+/**
  * Process one command segment against the stage net state, in order:
  * file writes update bindings, an uninstall negates an earlier install
  * of the same KB (or every install when its target is unidentifiable),
@@ -1076,8 +1405,28 @@ function processSegment(
 
   if (CLASSIC_TOKEN.test(segment)) state.stage.installsClassic = true;
 
-  // Echo narration: only its redirection side effect is real.
-  const echoAt = segment.search(ECHO_TOKEN);
+  // Echo narration: only its redirection side effect is real. An
+  // echo verb inside a quoted literal (iex 'Write-Host hello') is
+  // payload text, not narration, so only matches outside quotes
+  // count; the same applies to a comment marker inside quotes.
+  const outsideQuotes = (pattern: RegExp): number => {
+    const global = new RegExp(pattern.source, pattern.flags + "g");
+    for (const match of segment.matchAll(global)) {
+      const at = match.index ?? 0;
+      let quote: string | null = null;
+      for (let i = 0; i < at; i++) {
+        const ch = segment[i] ?? "";
+        if (quote) {
+          if (ch === quote) quote = null;
+        } else if (ch === '"' || ch === "'") {
+          quote = ch;
+        }
+      }
+      if (quote === null) return at;
+    }
+    return -1;
+  };
+  const echoAt = outsideQuotes(ECHO_TOKEN);
   if (echoAt >= 0) {
     const beforeEcho = segment.slice(0, echoAt).trim();
     if (beforeEcho === "") {
@@ -1086,8 +1435,48 @@ function processSegment(
     }
     segment = beforeEcho;
   }
-  const commentAt = segment.search(/\s#/);
+  const commentAt = outsideQuotes(/\s#/);
   if (commentAt >= 0) segment = segment.slice(0, commentAt);
+
+  // A verb built by string concatenation (& ('wu'+'sa.exe') ...)
+  // runs as the joined command; analyze it as such. A leading
+  // parenthesized or quoted literal verb is the verb itself.
+  segment = normalizeStringConcat(segment);
+  segment = segment.replace(
+    /^\s*\(\s*(['"])([A-Za-z0-9_.\\/:~-]+)\1\s*\)(?=\s|$)/,
+    "$2",
+  );
+  segment = segment.replace(/^\s*(['"])([A-Za-z0-9_.\\/:~-]+)\1(?=\s)/, "$2");
+
+  // Base64 payloads reaching execution and Invoke-Expression are
+  // decoded/analyzed or block a safe verdict; they never pass
+  // silently as an unexamined command.
+  if (processBase64Payloads(state, segment, ctx)) return;
+  if (processInvokeExpression(state, segment, ctx)) return;
+
+  // A command invoked through a variable, a parenthesized
+  // expression that did not resolve to a literal verb, or a
+  // -join/format-built string in a segment that touches the patch
+  // state cannot be proven benign: it blocks a safe verdict.
+  const variableCommand =
+    (/^\s*\$[A-Za-z_][A-Za-z0-9_]*(?::[A-Za-z_][A-Za-z0-9_]*)?\s+(?!=)/.test(
+      segment,
+    ) &&
+      !/^\s*\$(null|true|false)\b/i.test(segment)) ||
+    /^\s*%[A-Za-z_][A-Za-z0-9_]*%\s+/.test(segment);
+  const touchesPatch = /\/uninstall\b|\/kb:|\.(msu|cab)\b|\bKB\d{7}\b/i.test(
+    segment,
+  );
+  if (
+    variableCommand ||
+    (/^\s*\([\s\S]*?\)\s+(?:\/|[^\s]*\.(?:msu|cab)\b)/i.test(segment) &&
+      touchesPatch) ||
+    ((/-join\b/i.test(segment) || /\{\d+\}[^'"]*['"]\s*-f\s/i.test(segment)) &&
+      touchesPatch)
+  ) {
+    markOpaque(state);
+    return;
+  }
 
   // PowerShell -EncodedCommand (and -enc/-e/-ec): decode the
   // base64 UTF-16LE payload and analyze it as a normal PowerShell
@@ -1717,7 +2106,7 @@ export function judgeImage(
     // have removed the fix or added classic ASP.NET; safe is
     // unproven.
     const opaque = options.opaqueUnproven
-      ? "a PowerShell -EncodedCommand that could not be decoded"
+      ? "an opaque PowerShell command that could not be decoded or analyzed"
       : "a heredoc that could not be analyzed (unterminated, or run by a non-shell interpreter)";
     return {
       verdict: "AT-RISK",
