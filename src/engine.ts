@@ -144,6 +144,12 @@ interface StageState {
   vars: Map<string, StageVar>;
   /** True after SHELL ["powershell", ...]; the default shell is cmd. */
   shellPowershell: boolean;
+  /**
+   * Directory links created in this stage (mklink /J, a junction or
+   * symbolic link): normalized link path -> normalized target path,
+   * so a write through the link names the target file.
+   */
+  links: Map<string, string>;
 }
 
 interface Heredoc {
@@ -402,6 +408,49 @@ function restoreEscaped(text: string): string {
  * they never create proof by themselves, but a write through one of
  * them deletes any binding it may land on (see writeMayHitBinding).
  */
+/**
+ * Does an admin-share host name this same machine? Besides
+ * localhost, "." and the dotted loopback range, the numeric
+ * inet_aton spellings of a loopback address (127.1, 127.0.1, the
+ * single decimal/hex/octal 32-bit form of 127.0.0.1, and 0
+ * for 0.0.0.0) are treated conservatively as this machine, so
+ * the 127.1 and single-number admin shares
+ * name the local drive path. A numeric host outside 127.0.0.0/8
+ * is another machine and stays distinct.
+ */
+function isSelfShareHost(host: string): boolean {
+  if (
+    host === "localhost" ||
+    host === "localhost." ||
+    host === "." ||
+    host === "::1" ||
+    host === "[::1]" ||
+    host === "::1.ipv6-literal.net"
+  ) {
+    return true;
+  }
+  const parts = host.split(".");
+  if (parts.length > 4) return false;
+  const values: number[] = [];
+  for (const part of parts) {
+    let value: number;
+    if (/^0x[0-9a-f]+$/.test(part)) value = parseInt(part, 16);
+    else if (/^0[0-7]+$/.test(part)) value = parseInt(part, 8);
+    else if (/^(0|[1-9][0-9]*)$/.test(part)) value = parseInt(part, 10);
+    else return false;
+    values.push(value);
+  }
+  const last = values[values.length - 1] ?? 0;
+  const head = values.slice(0, -1);
+  if (head.some((v) => v > 255)) return false;
+  if (last >= 256 ** (5 - values.length)) return false;
+  let addr = last;
+  head.forEach((v, i) => {
+    addr += v * 256 ** (3 - i);
+  });
+  return addr === 0 || Math.floor(addr / 256 ** 3) === 127;
+}
+
 function normalizePath(raw: string, workdir: string): string {
   let path = restoreEscaped(stripQuotes(raw.trim()))
     .replace(/;$/, "")
@@ -412,11 +461,9 @@ function normalizePath(raw: string, workdir: string): string {
   }
   // Admin share on this machine names the local drive path. An admin
   // share on another host is a different machine and stays distinct.
-  const selfShare = path.match(
-    /^\/\/(?:localhost\.?|\.|127(?:\.\d{1,3}){3}|0\.0\.0\.0|::1\.ipv6-literal\.net)\/([a-z])\$(?=\/|$)/,
-  );
-  if (selfShare?.[1]) {
-    path = selfShare[1] + ":" + path.slice(selfShare[0].length);
+  const selfShare = path.match(/^\/\/([^/]+)\/([a-z])\$(?=\/|$)/);
+  if (selfShare?.[1] && selfShare[2] && isSelfShareHost(selfShare[1])) {
+    path = selfShare[2] + ":" + path.slice(selfShare[0].length);
     if (!path.includes("/")) path += "/";
   } else if (
     path.startsWith("//?/") ||
@@ -651,20 +698,53 @@ function expandDockerVars(vars: Map<string, StageVar>, text: string): string {
  * variable names are case-insensitive on Windows. A reference with
  * no derivable literal is left in place for conservative handling.
  */
+/**
+ * Windows environment values that are fixed on a container host
+ * unless the stage declares its own ARG/ENV literal for the name:
+ * %SystemDrive% / $env:SystemDrive /
+ * [Environment]::GetEnvironmentVariable('SystemDrive') is C:,
+ * %SystemRoot% and %windir% are C:\\Windows, and so on. A name
+ * with no fixed value stays unresolved and is handled
+ * conservatively by the caller.
+ */
+const KNOWN_ENV_DEFAULTS: Record<string, string> = {
+  systemdrive: "C:",
+  systemroot: "C:\\Windows",
+  windir: "C:\\Windows",
+  programfiles: "C:\\Program Files",
+  "programfiles(x86)": "C:\\Program Files (x86)",
+  commonprogramfiles: "C:\\Program Files\\Common Files",
+  programdata: "C:\\ProgramData",
+  allusersprofile: "C:\\ProgramData",
+  public: "C:\\Users\\Public",
+};
+
+function envValue(
+  vars: Map<string, StageVar> | undefined,
+  name: string,
+): string | null {
+  const declared = vars ? lookupVar(vars, name, true) : undefined;
+  if (declared) return declared.value;
+  return KNOWN_ENV_DEFAULTS[name.toLowerCase()] ?? null;
+}
+
 function expandShellVars(
   state: StageState,
   text: string,
   shell: "cmd" | "powershell" | "other",
 ): string {
   if (shell === "cmd") {
-    return text.replace(/%([A-Za-z_][A-Za-z0-9_]*)%/g, (whole, name) => {
-      return lookupVar(state.vars, name as string, true)?.value ?? whole;
+    return text.replace(/%([A-Za-z_][A-Za-z0-9_()]*)%/g, (whole, name) => {
+      return envValue(state.vars, name as string) ?? whole;
     });
   }
   if (shell === "powershell") {
-    return text.replace(/\$env:([A-Za-z_][A-Za-z0-9_]*)/gi, (whole, name) => {
-      return lookupVar(state.vars, name as string, true)?.value ?? whole;
-    });
+    return text.replace(
+      /\$\{env:([A-Za-z_][A-Za-z0-9_()]*)\}|\$env:([A-Za-z_][A-Za-z0-9_()]*)/gi,
+      (whole, braced: string | undefined, plain: string | undefined) => {
+        return envValue(state.vars, braced ?? plain ?? "") ?? whole;
+      },
+    );
   }
   return text;
 }
@@ -693,6 +773,67 @@ function clearAllBindings(state: StageState): void {
  * new content carries no (or a different) KB deletes the old binding:
  * only a file still bound at install time counts.
  */
+/** Resolve a normalized key through directory links in the stage. */
+function resolveLinkKey(state: StageState, key: string): string {
+  let out = key;
+  for (let round = 0; round < 10; round++) {
+    let best: string | null = null;
+    for (const link of state.links.keys()) {
+      if (
+        (out === link || out.startsWith(link + "/")) &&
+        (best === null || link.length > best.length)
+      ) {
+        best = link;
+      }
+    }
+    if (best === null) break;
+    out = (state.links.get(best) ?? best) + out.slice(best.length);
+  }
+  return out;
+}
+
+/**
+ * Record a link created in the stage. A directory link (mklink /J
+ * or /D, a junction, a symbolic link to a directory) makes every
+ * path under the link name the target path. A hard link or a
+ * symbolic link to a file carries the target binding at the link
+ * name, so installing through either name counts and deleting one
+ * name leaves the other. A link whose ends cannot be derived may
+ * alias any bound directory, so no binding stays proven.
+ */
+function recordLink(
+  state: StageState,
+  linkRaw: string | null,
+  targetRaw: string | null,
+  isDirectory: boolean,
+): void {
+  if (
+    !linkRaw ||
+    !targetRaw ||
+    hasUnresolvedVar(linkRaw) ||
+    hasUnresolvedVar(targetRaw)
+  ) {
+    clearAllBindings(state);
+    return;
+  }
+  if (!isDirectory) {
+    setBinding(state, linkRaw, lookupBinding(state, targetRaw) ?? null);
+    return;
+  }
+  const linkKey = normalizePath(linkRaw, state.workdir);
+  let targetKey: string;
+  if (isRelativePath(targetRaw) && /^[a-z]:\//.test(linkKey)) {
+    // A relative symbolic-link target resolves from the link's
+    // parent directory, not from the workdir.
+    const parent = linkKey.replace(/\/[^/]*$/, "");
+    targetKey = normalizePath(parent + "/" + targetRaw, "");
+  } else {
+    targetKey = normalizePath(targetRaw, state.workdir);
+  }
+  clearBindingsUnder(state, linkRaw);
+  state.links.set(linkKey, resolveLinkKey(state, targetKey));
+}
+
 function setBinding(
   state: StageState,
   targetRaw: string,
@@ -714,7 +855,7 @@ function setBinding(
     clearAllBindings(state);
     return;
   }
-  const key = normalizePath(target, state.workdir);
+  const key = resolveLinkKey(state, normalizePath(target, state.workdir));
   // A write through an 8.3 short name, a root-relative or
   // drive-relative spelling, or a relative path with no known
   // WORKDIR may land on a bound file even though the spelled paths
@@ -742,7 +883,9 @@ function lookupBinding(state: StageState, fileRaw: string): string | undefined {
   ) {
     return undefined;
   }
-  return state.fileKbs.get(normalizePath(fileRaw, state.workdir));
+  return state.fileKbs.get(
+    resolveLinkKey(state, normalizePath(fileRaw, state.workdir)),
+  );
 }
 
 /**
@@ -759,7 +902,7 @@ function clearBindingsUnder(state: StageState, destRaw: string): void {
     clearAllBindings(state);
     return;
   }
-  const dest = normalizePath(destRaw, state.workdir);
+  const dest = resolveLinkKey(state, normalizePath(destRaw, state.workdir));
   for (const [key, bound] of [...state.fileKbs]) {
     if (destMayCoverBinding(dest, key)) {
       recordOverwritten(state, bound);
@@ -1218,35 +1361,25 @@ function processDotNetIo(
     else setBinding(state, target, null);
   };
 
-  let handled = false;
-  // Static [IO.File]/[System.IO.Directory] and FileSystem calls.
-  const staticCall =
-    /\[\s*(?:system\.)?(?:io\s*\.\s*(file|directory)|microsoft\.visualbasic\.fileio\.filesystem|visualbasic\.fileio\.filesystem)\s*\]\s*::\s*([a-z]+)\s*\(/gi;
-  for (const match of segment.matchAll(staticCall)) {
-    const kind = (match[1] ?? "file").toLowerCase();
-    const method = (match[2] ?? "").toLowerCase();
-    const open = (match.index ?? 0) + match[0].length - 1;
-    const call = parseCallArgs(segment, open);
-    if (!call) {
-      if (
-        /^(delete|copy|move|append|create|write|replace|openwrite|deletefile|copyfile|movefile|renamefile|deletedirectory|copydirectory|movedirectory|renamedirectory)/.test(
-          method,
-        )
-      ) {
-        markOpaque(state);
-        handled = true;
-      }
-      continue;
-    }
-    const args = call.args;
+  // One static .NET IO call, however it was reached: directly
+  // ([IO.File]::Delete), through a type variable ($t::Delete), or
+  // by reflection (GetMethod('Delete').Invoke(...)). Returns true
+  // when the call was a destructive verb handled here; read-only
+  // members write nothing and return false.
+  const applyStatic = (
+    kind: string,
+    method: string,
+    args: string[],
+  ): boolean => {
     if (
       method === "delete" ||
       method === "deletefile" ||
       method === "deletedirectory"
     ) {
       applyDelete(argValue(args[0]));
-      handled = true;
-    } else if (
+      return true;
+    }
+    if (
       method === "copy" ||
       method === "copyfile" ||
       method === "copydirectory"
@@ -1257,8 +1390,9 @@ function processDotNetIo(
         false,
         kind === "directory" || method === "copydirectory",
       );
-      handled = true;
-    } else if (
+      return true;
+    }
+    if (
       method === "move" ||
       method === "movefile" ||
       method === "movedirectory"
@@ -1269,8 +1403,9 @@ function processDotNetIo(
         true,
         kind === "directory" || method === "movedirectory",
       );
-      handled = true;
-    } else if (method === "renamefile" || method === "renamedirectory") {
+      return true;
+    }
+    if (method === "renamefile" || method === "renamedirectory") {
       // RenameFile(source, newName): the bound file leaves its path.
       const source = argValue(args[0]);
       const newName = argValue(args[1]);
@@ -1286,23 +1421,26 @@ function processDotNetIo(
           );
         }
       }
-      handled = true;
-    } else if (
+      return true;
+    }
+    if (
       /^(appendalltext|appendalllines|appendtext|create|createtext|writealltext|writeallbytes|writealllines|openwrite|encrypt|decrypt)$/.test(
         method,
       )
     ) {
       applyOverwrite(argValue(args[0]));
-      handled = true;
-    } else if (method === "replace") {
+      return true;
+    }
+    if (method === "replace") {
       // Replace(source, destination, backup): destination takes the
       // source content, the backup file is overwritten too.
       applyCopyMove(argValue(args[0]), argValue(args[1]), false, false);
       if (args[2] !== undefined && !/^\$null$/i.test(args[2].trim())) {
         applyOverwrite(argValue(args[2]));
       }
-      handled = true;
-    } else if (method === "open") {
+      return true;
+    }
+    if (method === "open") {
       // File.Open(path, mode): Create/CreateNew/Append/Truncate
       // write; Open/OpenOrCreate may only read. An underivable
       // mode in a file call is treated as a write.
@@ -1311,18 +1449,186 @@ function processDotNetIo(
         /openread|openorcreate/.test(mode) &&
         !/create(?!or)/.test(mode.replace("openorcreate", ""))
       ) {
-        // read-only open: writes nothing
-      } else if (args[1] === undefined) {
-        // File.Open(path) is not a real overload; leave it alone.
-      } else {
-        applyOverwrite(argValue(args[0]));
-        handled = true;
+        return false;
       }
+      if (args[1] === undefined) return false;
+      applyOverwrite(argValue(args[0]));
+      return true;
+    }
+    if (method === "createsymboliclink" || method === "createhardlink") {
+      recordLink(
+        state,
+        argValue(args[0]),
+        argValue(args[1]),
+        method === "createsymboliclink" && kind === "directory",
+      );
+      return true;
     }
     // Exists/ReadAllText/OpenRead/OpenText/GetAttributes and
     // Directory.CreateDirectory/GetFiles write nothing here.
+    return false;
+  };
+  const DESTRUCTIVE_METHOD =
+    /^(delete|copy|move|append|create|write|replace|openwrite|encrypt|decrypt|deletefile|copyfile|movefile|renamefile|deletedirectory|copydirectory|movedirectory|renamedirectory|createsymboliclink|createhardlink)/;
+
+  let handled = false;
+  // Static [IO.File]/[System.IO.Directory] and FileSystem calls.
+  const staticCall =
+    /\[\s*(?:system\.)?(?:io\s*\.\s*(file|directory)|microsoft\.visualbasic\.fileio\.filesystem|visualbasic\.fileio\.filesystem)\s*\]\s*::\s*([a-z]+)\s*\(/gi;
+  for (const match of segment.matchAll(staticCall)) {
+    const kind = (match[1] ?? "file").toLowerCase();
+    const method = (match[2] ?? "").toLowerCase();
+    const open = (match.index ?? 0) + match[0].length - 1;
+    const call = parseCallArgs(segment, open);
+    if (!call) {
+      if (DESTRUCTIVE_METHOD.test(method)) {
+        markOpaque(state);
+        handled = true;
+      }
+      continue;
+    }
+    if (applyStatic(kind, method, call.args)) handled = true;
   }
   if (handled) return true;
+
+  // Reflection: [IO.File].GetMethod('Delete', ...).Invoke($null,
+  // @('C:\app\update.msu')), the same through a method variable
+  // ($m.Invoke(...)), a type variable ($t::Delete(...)), or
+  // InvokeMember. A destructive reflected call is decoded and
+  // judged as the static call it runs; one that cannot be decoded
+  // is opaque and blocks a safe verdict. A reflected read-only
+  // member (Exists, ReadAllText) writes nothing.
+  const invokeTargetArgs = (invokeArgs: string[]): string[] | null => {
+    const raw = (invokeArgs[1] ?? "").trim();
+    if (raw === "") return null;
+    const uncast = raw.replace(/^\[\s*object\s*\[\s*\]\s*\]\s*/i, "");
+    const items = arrayArgItems(uncast);
+    if (items !== null) return items.map((item) => "'" + item + "'");
+    const varRef = uncast.match(/^\$([A-Za-z_][A-Za-z0-9_]*)$/);
+    const known = varRef?.[1]
+      ? psVars?.get(varRef[1].toLowerCase())
+      : undefined;
+    if (known?.kind === "array") {
+      return known.items.map((item) => "'" + item + "'");
+    }
+    if (known?.kind === "string") return ["'" + known.value + "'"];
+    const single = literalCallArg(uncast, psVars);
+    return single === null ? null : ["'" + single + "'"];
+  };
+  const applyReflected = (
+    kind: string,
+    method: string | null,
+    targetArgs: string[] | null,
+  ): boolean => {
+    if (method === null || !DESTRUCTIVE_METHOD.test(method)) {
+      if (method !== null) return true;
+      markOpaque(state);
+      return true;
+    }
+    if (targetArgs === null) {
+      markOpaque(state);
+      return true;
+    }
+    applyStatic(kind, method, targetArgs);
+    return true;
+  };
+  const reflected =
+    /\[\s*(?:system\.)?(?:io\s*\.\s*(file|directory)|microsoft\.visualbasic\.fileio\.filesystem)\s*\]\s*(?:::|\.)\s*(getmethods?|invokemember)\s*\(/gi;
+  for (const match of segment.matchAll(reflected)) {
+    const kind = (match[1] ?? "file").toLowerCase();
+    const open = (match.index ?? 0) + match[0].length - 1;
+    const call = parseCallArgs(segment, open);
+    if (!call) {
+      markOpaque(state);
+      return true;
+    }
+    const method =
+      literalCallArg(call.args[0] ?? "", psVars)?.toLowerCase() ?? null;
+    if ((match[2] ?? "").toLowerCase() === "invokemember") {
+      // InvokeMember(name, flags, binder, target, argsArray)
+      const targetArgs = invokeTargetArgs(["", call.args[4] ?? ""]);
+      return applyReflected(kind, method, targetArgs);
+    }
+    const after = segment.slice(call.end + 1);
+    const invoke = after.match(/^\s*\.\s*invoke\s*\(/i);
+    if (!invoke) {
+      // GetMethod without an Invoke in this segment runs nothing
+      // here; an assignment of it is recorded as a method variable.
+      continue;
+    }
+    const invokeCall = parseCallArgs(after, invoke[0].length - 1);
+    if (!invokeCall) {
+      markOpaque(state);
+      return true;
+    }
+    return applyReflected(kind, method, invokeTargetArgs(invokeCall.args));
+  }
+  if (/\bgetmethods?\s*\(/i.test(segment) && /\.invoke\s*\(/i.test(segment)) {
+    // A reflected invoke through a type this analyzer cannot name
+    // (for example [type]::GetType(...).GetMethod(...).Invoke(...))
+    // may run any destructive verb: opaque, never a silent pass.
+    const named = segment.match(/getmethods?\s*\(\s*(['"])([A-Za-z]+)\1/i);
+    if (!named?.[2] || DESTRUCTIVE_METHOD.test(named[2].toLowerCase())) {
+      markOpaque(state);
+      return true;
+    }
+    return true;
+  }
+  const varInvokeMethod = segment.match(
+    /\$([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*invoke\s*\(/i,
+  );
+  if (varInvokeMethod?.[1]) {
+    const known = psVars?.get(varInvokeMethod[1].toLowerCase());
+    if (known?.kind === "method") {
+      const open = (varInvokeMethod.index ?? 0) + varInvokeMethod[0].length - 1;
+      const call = parseCallArgs(segment, open);
+      if (!call) {
+        markOpaque(state);
+        return true;
+      }
+      return applyReflected(
+        known.typeKind,
+        known.method,
+        invokeTargetArgs(call.args),
+      );
+    }
+  }
+  const varStatic = /\$([A-Za-z_][A-Za-z0-9_]*)\s*::\s*([a-z]+)\s*\(/gi;
+  for (const match of segment.matchAll(varStatic)) {
+    const method = (match[2] ?? "").toLowerCase();
+    const known = psVars?.get((match[1] ?? "").toLowerCase());
+    if (known?.kind === "type") {
+      const typeName = known.value.toLowerCase().replace(/^system\./, "");
+      const kind =
+        typeName === "io.directory"
+          ? "directory"
+          : typeName === "io.file" ||
+              typeName.endsWith("visualbasic.fileio.filesystem")
+            ? "file"
+            : null;
+      if (kind === null) {
+        if (DESTRUCTIVE_METHOD.test(method)) {
+          markOpaque(state);
+          return true;
+        }
+        continue;
+      }
+      const open = (match.index ?? 0) + match[0].length - 1;
+      const call = parseCallArgs(segment, open);
+      if (!call) {
+        if (DESTRUCTIVE_METHOD.test(method)) markOpaque(state);
+        return true;
+      }
+      if (applyStatic(kind, method, call.args)) return true;
+      continue;
+    }
+    if (DESTRUCTIVE_METHOD.test(method)) {
+      // A destructive static call through a type that cannot be
+      // derived may delete any bound file.
+      markOpaque(state);
+      return true;
+    }
+  }
 
   // Instance form with a literal receiver path:
   // (Get-Item 'C:\app\update.msu').Delete(),
@@ -1429,6 +1735,115 @@ function processFileWrite(
   }
   if (processRen(state, segment, pipelineValues)) return true;
   if (processDotNetIo(state, segment, writeUnproven, psVars)) return true;
+
+  // Links: mklink /J or /D (junction / directory symbolic link),
+  // mklink /H (hard link), a plain mklink, fsutil hardlink create,
+  // ln -s, and New-Item -ItemType Junction/SymbolicLink/HardLink
+  // make the link name alias the target, so a later delete, copy
+  // or install through the link names the target file.
+  const mklink = segment.match(
+    /^\s*(?:[&.]\s*)?(?:[^\s"']*[\\/])?mklink(\.exe)?(?=\s|$)/i,
+  );
+  if (mklink) {
+    const tokens = tokenize(
+      segment.slice((mklink.index ?? 0) + mklink[0].length),
+    );
+    const flags = tokens
+      .filter((t) => /^\/[a-z]+$/i.test(t))
+      .join(" ")
+      .toLowerCase();
+    const positional = tokens.filter((t) => !/^\/[a-z]+$/i.test(t));
+    const link = positional[0] ?? null;
+    const target = positional[1] ?? null;
+    const isDirectory =
+      /\/(j|d)\b/.test(flags) ||
+      (!/\/h\b/.test(flags) &&
+        target !== null &&
+        lookupBinding(state, target) === undefined &&
+        !/\.(msu|cab)$/i.test(target));
+    recordLink(state, link, target, isDirectory);
+    return true;
+  }
+  const fsutilHardlink = segment.match(
+    /^\s*(?:[^\s"']*[\\/])?fsutil(\.exe)?\s+hardlink\s+create(?=\s|$)/i,
+  );
+  if (fsutilHardlink) {
+    const positional = tokenize(
+      segment.slice((fsutilHardlink.index ?? 0) + fsutilHardlink[0].length),
+    );
+    recordLink(state, positional[0] ?? null, positional[1] ?? null, false);
+    return true;
+  }
+  const lnLink = segment.match(
+    /^\s*(?:[^\s"']*[\\/])?ln\s+-[a-z]*s[a-z]*(?=\s|$)/i,
+  );
+  if (lnLink) {
+    const positional = tokenize(
+      segment.slice((lnLink.index ?? 0) + lnLink[0].length),
+    ).filter((t) => !t.startsWith("-"));
+    const target = positional[0] ?? null;
+    const link = positional[1] ?? null;
+    recordLink(
+      state,
+      link,
+      target,
+      target !== null &&
+        lookupBinding(state, target) === undefined &&
+        !/\.(msu|cab)$/i.test(target),
+    );
+    return true;
+  }
+  const newItemLink = segment.match(
+    /^\s*(?:[&.]\s*)?(?:(?:[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)+\\)?)?(new-item|ni)(?=\s|$)/i,
+  );
+  if (newItemLink?.[1]) {
+    const tokens = tokenize(
+      segment.slice((newItemLink.index ?? 0) + newItemLink[0].length),
+    );
+    const args = parsePsArgs(
+      tokens,
+      [
+        "path",
+        "literalpath",
+        "name",
+        "itemtype",
+        "type",
+        "target",
+        "value",
+        "credential",
+      ],
+      ["force", "passthru"],
+    );
+    const itemType = (
+      args.named.get("itemtype") ??
+      args.named.get("type") ??
+      ""
+    ).toLowerCase();
+    if (/^(junction|symboliclink|hardlink)$/.test(itemType)) {
+      let link =
+        args.named.get("path") ??
+        args.named.get("literalpath") ??
+        args.positional[0] ??
+        null;
+      const itemName = args.named.get("name");
+      if (link !== null && itemName !== undefined && !/[\\/]/.test(itemName)) {
+        link = link.replace(/[\\/]?$/, "/") + itemName;
+      }
+      const target =
+        args.named.get("target") ??
+        args.named.get("value") ??
+        args.positional[1] ??
+        null;
+      const isDirectory =
+        itemType === "junction" ||
+        (itemType === "symboliclink" &&
+          target !== null &&
+          lookupBinding(state, target) === undefined &&
+          !/\.(msu|cab)$/i.test(target));
+      recordLink(state, args.unknown ? null : link, target, isDirectory);
+      return true;
+    }
+  }
 
   // .NET WebClient download: DownloadFile(source, destination) is
   // the classic Windows idiom; the destination is the second
@@ -1800,6 +2215,7 @@ function processFileWrite(
         "filepath",
         "value",
         "itemtype",
+        "target",
         "name",
         "encoding",
         "filter",
@@ -1869,6 +2285,8 @@ type PsVar =
   | { kind: "array"; items: string[] }
   | { kind: "string"; value: string }
   | { kind: "scriptblock"; body: string }
+  | { kind: "type"; value: string }
+  | { kind: "method"; typeKind: string; method: string }
   | { kind: "unknown" };
 
 interface SegmentContext {
@@ -1895,7 +2313,7 @@ interface SegmentContext {
    */
   psVars?: Map<string, PsVar>;
   /** Functions defined earlier in the same process, by lower name. */
-  psFunctions?: Map<string, string>;
+  psFunctions?: Map<string, PsFunction>;
   /**
    * Aliases defined earlier in the same process (Set-Alias/
    * New-Alias/sal/nal), by lower name; a null target cannot be
@@ -1910,6 +2328,8 @@ interface SegmentContext {
    * Get-Item path); null when piped input cannot be derived.
    */
   pipelineValues?: string[] | null;
+  /** Function/scriptblock invocation nesting, against recursion. */
+  callDepth?: number;
 }
 
 const PROVEN: SegmentContext = {
@@ -1932,7 +2352,7 @@ function processChain(
 ): void {
   const { segments, ops } = splitCommandsWithOps(body);
   const psVars = inherited.psVars ?? new Map<string, PsVar>();
-  const psFunctions = inherited.psFunctions ?? new Map<string, string>();
+  const psFunctions = inherited.psFunctions ?? new Map<string, PsFunction>();
   const psAliases = inherited.psAliases ?? new Map<string, string | null>();
   const psRemovedAliases = inherited.psRemovedAliases ?? new Set<string>();
   segments.forEach((segment, idx) => {
@@ -1969,6 +2389,7 @@ function processChain(
       psFunctions,
       psAliases,
       psRemovedAliases,
+      callDepth: inherited.callDepth,
       pipelineValues:
         idx > 0 && ops[idx - 1] === "|"
           ? pipelineLiteralValues(segments[idx - 1] ?? "", psVars)
@@ -2196,12 +2617,15 @@ function combinePathParts(parts: string[]): string {
  * cannot be derived is left in place; the caller blocks a safe
  * verdict when such a segment touches the patch state.
  */
-function normalizeStaticBuilders(segment: string): string {
+function normalizeStaticBuilders(
+  segment: string,
+  envVars?: Map<string, StageVar>,
+): string {
   let out = segment;
   for (let round = 0; round < 20; round++) {
     let replaced = false;
     const staticCall =
-      /\[\s*(?:system\.)?(string|io\s*\.\s*path)\s*\]\s*::\s*(concat|join|format|combine|getfullpath|getfilename|getdirectoryname|getpathroot)\s*\(/gi;
+      /\[\s*(?:system\.)?(string|io\s*\.\s*path|environment)\s*\]\s*::\s*(concat|join|format|combine|getfullpath|getfilename|getdirectoryname|getpathroot|changeextension|getextension|getfilenamewithoutextension|getenvironmentvariable|expandenvironmentvariables)\s*\(/gi;
     for (const match of out.matchAll(staticCall)) {
       const open = (match.index ?? 0) + match[0].length - 1;
       const call = parseCallArgs(out, open);
@@ -2211,7 +2635,11 @@ function normalizeStaticBuilders(segment: string): string {
       let value: string | null = null;
       if (method === "concat" && literals.every((v) => v !== null)) {
         value = literals.join("");
-      } else if (method === "join" && literals[0] !== null) {
+      } else if (
+        method === "join" &&
+        !(match[1] ?? "").toLowerCase().includes("path") &&
+        literals[0] !== null
+      ) {
         const rest = call.args.slice(1);
         const items =
           rest.length === 1
@@ -2262,6 +2690,53 @@ function normalizeStaticBuilders(segment: string): string {
         value = at > 0 ? literals[0].slice(0, at) : "";
       } else if (method === "getpathroot" && literals[0] != null) {
         value = literals[0].match(/^[a-z]:[\\/]?/i)?.[0] ?? "";
+      } else if (
+        method === "join" &&
+        (match[1] ?? "").toLowerCase().includes("path") &&
+        literals.length >= 1 &&
+        literals.every((v) => v !== null)
+      ) {
+        // [IO.Path]::Join combines path parts like Combine.
+        value = combinePathParts(literals as string[]);
+      } else if (method === "changeextension" && literals[0] != null) {
+        const extArg = (call.args[1] ?? "").trim();
+        const ext = /^\$null$/i.test(extArg) ? "" : literals[1];
+        if (ext !== null && ext !== undefined) {
+          const path = literals[0];
+          const slash = Math.max(path.lastIndexOf("\\"), path.lastIndexOf("/"));
+          const dot = path.lastIndexOf(".");
+          const base = dot > slash ? path.slice(0, dot) : path;
+          value =
+            ext === "" ? base : base + (ext.startsWith(".") ? ext : "." + ext);
+        }
+      } else if (method === "getextension" && literals[0] != null) {
+        const path = literals[0];
+        const slash = Math.max(path.lastIndexOf("\\"), path.lastIndexOf("/"));
+        const dot = path.lastIndexOf(".");
+        value = dot > slash ? path.slice(dot) : "";
+      } else if (
+        method === "getfilenamewithoutextension" &&
+        literals[0] != null
+      ) {
+        const name = literals[0].split(/[\\/]/).pop() ?? literals[0];
+        const dot = name.lastIndexOf(".");
+        value = dot > 0 ? name.slice(0, dot) : name;
+      } else if (method === "getenvironmentvariable" && literals[0] != null) {
+        value = envValue(envVars, literals[0]);
+      } else if (
+        method === "expandenvironmentvariables" &&
+        literals[0] != null
+      ) {
+        let ok = true;
+        value = literals[0].replace(
+          /%([A-Za-z_][A-Za-z0-9_()]*)%/g,
+          (whole, name: string) => {
+            const resolved = envValue(envVars, name);
+            if (resolved === null) ok = false;
+            return resolved ?? whole;
+          },
+        );
+        if (!ok) value = null;
       }
       if (value === null || value.includes("'")) continue;
       out =
@@ -2353,10 +2828,26 @@ function normalizeStaticBuilders(segment: string): string {
  * (('C:\app\upd' + 'ate.msu'), @('a','b')) unwraps to the literal
  * itself, so it lands in the same path position as a plain string.
  */
-function normalizeStringConcat(segment: string): string {
+function normalizeStringConcat(
+  segment: string,
+  envVars?: Map<string, StageVar>,
+  psVars?: Map<string, PsVar>,
+): string {
   let out = segment;
+  // A type held in a variable ($t=[IO.File]; $t::Delete(...)) names
+  // that type: substitute it so every later check sees the static
+  // call that actually runs.
+  if (psVars) {
+    out = out.replace(
+      /\$([A-Za-z_][A-Za-z0-9_]*)\s*::/g,
+      (whole, name: string) => {
+        const known = psVars.get(name.toLowerCase());
+        return known?.kind === "type" ? "[" + known.value + "]::" : whole;
+      },
+    );
+  }
   for (let i = 0; i < 10; i++) {
-    out = normalizeStaticBuilders(out);
+    out = normalizeStaticBuilders(out, envVars);
     // Escaped double quotes inside a -Command string join the same
     // way: & (\"wu\" + \"sa.exe\") runs wusa.exe.
     let joined = out.replace(
@@ -2388,7 +2879,7 @@ function normalizeStringConcat(segment: string): string {
         // the spaced form [IO.File]::Delete ('path'); a cmdlet
         // argument ri ('path') unwraps to the literal itself.
         return /[A-Za-z0-9_\])]$/.test(before) ||
-          /(?:\.|::)\s*(?:delete|create|createtext|copy|move|appendalltext|appendalllines|appendtext|writealltext|writeallbytes|writealllines|replace|openwrite|concat|join|format|combine|getfullpath|getfilename|getdirectoryname|invoke|invokereturnasis)\s*$/i.test(
+          /(?:\.|::)\s*(?:delete|create|createtext|copy|move|appendalltext|appendalllines|appendtext|writealltext|writeallbytes|writealllines|replace|openwrite|concat|join|format|combine|getfullpath|getfilename|getdirectoryname|changeextension|getextension|getfilenamewithoutextension|getenvironmentvariable|expandenvironmentvariables|invoke|invokereturnasis)\s*$/i.test(
             before,
           )
           ? whole
@@ -2582,6 +3073,24 @@ function parseHashLiteral(
 /** Classify an assignment right-hand side as a literal variable. */
 function literalVar(text: string, psVars: Map<string, PsVar>): PsVar | null {
   const trimmed = text.trim();
+  // $t = [IO.File] records the type, so $t::Delete(...) analyzes
+  // as the static call it runs.
+  const typeLiteral = trimmed.match(/^\[\s*([A-Za-z][A-Za-z0-9_. ]*)\]$/);
+  if (typeLiteral?.[1]) {
+    return { kind: "type", value: typeLiteral[1].replace(/\s+/g, "") };
+  }
+  // $m = [IO.File].GetMethod('Delete', ...) records the reflected
+  // method, so $m.Invoke($null, @('...')) analyzes as that call.
+  const methodLiteral = trimmed.match(
+    /^\[\s*(?:system\.)?(io\s*\.\s*(file|directory)|microsoft\.visualbasic\.fileio\.filesystem)\s*\]\s*(?:::|\.)\s*getmethods?\s*\(\s*(['"])([A-Za-z]+)\3/i,
+  );
+  if (methodLiteral?.[4]) {
+    return {
+      kind: "method",
+      typeKind: (methodLiteral[2] ?? "file").toLowerCase(),
+      method: methodLiteral[4].toLowerCase(),
+    };
+  }
   // $sb = [scriptblock]::Create('ri C:\app\update.msu') records the
   // literal scriptblock, like $sb = { ... }.
   const created = trimmed.match(
@@ -2903,6 +3412,205 @@ function pipelineLiteralValues(
  * invocation whose scriptblock cannot be derived is opaque.
  * Returns true when the segment was handled here.
  */
+/** A function or scriptblock defined in this process. */
+interface PsFunction {
+  body: string;
+  params: Array<{
+    name: string;
+    defaultValue: string | null;
+    hasDefault: boolean;
+  }>;
+}
+
+/** Parse param declarations: param($p, [string]$q = 'x', ...). */
+function parseParamDecls(
+  decls: string[],
+  psVars?: Map<string, PsVar>,
+): PsFunction["params"] {
+  const params: PsFunction["params"] = [];
+  for (const decl of decls) {
+    let depth = 0;
+    let quote: string | null = null;
+    let eq = -1;
+    for (let i = 0; i < decl.length; i++) {
+      const ch = decl[i] ?? "";
+      if (quote) {
+        if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'") quote = ch;
+      else if (ch === "(" || ch === "{" || ch === "[") depth += 1;
+      else if (ch === ")" || ch === "}" || ch === "]") depth -= 1;
+      else if (ch === "=" && depth === 0) {
+        eq = i;
+        break;
+      }
+    }
+    let left = (eq >= 0 ? decl.slice(0, eq) : decl).trim();
+    // Strip [Parameter(...)] attributes and [string] type casts.
+    while (left.startsWith("[")) {
+      let bracketDepth = 0;
+      let close = -1;
+      for (let i = 0; i < left.length; i++) {
+        if (left[i] === "[") bracketDepth += 1;
+        if (left[i] === "]") {
+          bracketDepth -= 1;
+          if (bracketDepth === 0) {
+            close = i;
+            break;
+          }
+        }
+      }
+      if (close < 0) break;
+      left = left.slice(close + 1).trim();
+    }
+    const name = left.match(/\$([A-Za-z_][A-Za-z0-9_]*)/)?.[1];
+    if (!name) continue;
+    params.push({
+      name: name.toLowerCase(),
+      defaultValue: eq >= 0 ? literalCallArg(decl.slice(eq + 1), psVars) : null,
+      hasDefault: eq >= 0,
+    });
+  }
+  return params;
+}
+
+/**
+ * A function/scriptblock body with its param() declaration lifted
+ * out, so a call can bind its arguments to those parameters:
+ * function zap { param($p) ri $p }; zap C:\\app\\update.msu runs
+ * ri on that path, exactly like the $args form.
+ */
+function extractPsFunction(
+  body: string,
+  parenDecls?: string[],
+  psVars?: Map<string, PsVar>,
+): PsFunction {
+  if (parenDecls !== undefined) {
+    return { body, params: parseParamDecls(parenDecls, psVars) };
+  }
+  const param = body.match(/^\s*param\s*\(/i);
+  if (param) {
+    const open = param[0].length - 1;
+    const call = parseCallArgs(body, open);
+    if (call) {
+      return {
+        body: body.slice(call.end + 1).replace(/^\s*;/, ""),
+        params: parseParamDecls(call.args, psVars),
+      };
+    }
+  }
+  return { body, params: [] };
+}
+
+/** Split call arguments on top-level whitespace. */
+function splitArgTokens(text: string): string[] {
+  const tokens: string[] = [];
+  let current = "";
+  let quote: string | null = null;
+  let depth = 0;
+  for (const ch of text.trim()) {
+    if (quote) {
+      current += ch;
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === "(" || ch === "{" || ch === "[") depth += 1;
+    if (ch === ")" || ch === "}" || ch === "]") {
+      depth = Math.max(0, depth - 1);
+    }
+    if (/\s/.test(ch) && depth === 0) {
+      if (current !== "") tokens.push(current);
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  if (current !== "") tokens.push(current);
+  return tokens;
+}
+
+/**
+ * Bind call arguments to a function/scriptblock body: positional
+ * arguments fill param() parameters in order, -name value binds
+ * by name (or unambiguous prefix), a parameter default fills an
+ * unbound parameter, and the rest is $args. A literal argument
+ * substitutes as that literal, so zap C:\\other\\x.msu deletes
+ * elsewhere and keeps a bound file proven; an argument that
+ * cannot be derived stays a variable and is judged
+ * conservatively downstream.
+ */
+function bindPsFunction(
+  fn: PsFunction,
+  argTokens: string[],
+  psVars?: Map<string, PsVar>,
+): string {
+  const bound = new Map<string, string>();
+  const positional: string[] = [];
+  const render = (token: string): string => {
+    const literal = literalCallArg(token, psVars);
+    if (literal !== null) return "'" + literal.replace(/'/g, "''") + "'";
+    if (/^\$[A-Za-z_]/.test(token)) return token;
+    return "'" + token.replace(/'/g, "''") + "'";
+  };
+  for (let i = 0; i < argTokens.length; i++) {
+    const token = argTokens[i] ?? "";
+    const named = token.match(/^-([A-Za-z][A-Za-z0-9]*)(?:[:=]([\s\S]*))?$/);
+    if (named?.[1]) {
+      const wanted = named[1].toLowerCase();
+      const matches = fn.params.filter((param) =>
+        param.name.startsWith(wanted),
+      );
+      if (matches.length === 1 && matches[0]) {
+        if (named[2] !== undefined && named[2] !== "") {
+          bound.set(matches[0].name, render(named[2]));
+        } else if (
+          argTokens[i + 1] !== undefined &&
+          !/^-[A-Za-z]/.test(argTokens[i + 1] ?? "")
+        ) {
+          bound.set(matches[0].name, render(argTokens[i + 1] ?? ""));
+          i += 1;
+        } else {
+          bound.set(matches[0].name, "'true'");
+        }
+        continue;
+      }
+    }
+    positional.push(token);
+  }
+  let body = fn.body;
+  let nextPositional = 0;
+  for (const param of fn.params) {
+    let value = bound.get(param.name);
+    if (value === undefined && nextPositional < positional.length) {
+      value = render(positional[nextPositional] ?? "");
+      nextPositional += 1;
+    }
+    if (
+      value === undefined &&
+      param.hasDefault &&
+      param.defaultValue !== null
+    ) {
+      value = "'" + param.defaultValue.replace(/'/g, "''") + "'";
+    }
+    if (value === undefined) continue;
+    const name = param.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    body = body
+      .replace(new RegExp("\\$\\{" + name + "\\}", "gi"), value)
+      .replace(new RegExp("\\$" + name + "\\b(?!\\s*[.\\[])", "gi"), value);
+  }
+  const rest = positional.slice(nextPositional);
+  if (rest.length > 0) {
+    body = body.replace(/\$args\b/gi, rest.map(render).join(" "));
+  }
+  return body;
+}
+
 function processScriptBlocks(
   state: StageState,
   segment: string,
@@ -2910,6 +3618,15 @@ function processScriptBlocks(
 ): boolean {
   const psVars = ctx.psVars ?? new Map<string, PsVar>();
   const runBody = (body: string, values?: string[] | null): void => {
+    if ((ctx.callDepth ?? 0) >= 10) {
+      markOpaque(state);
+      return;
+    }
+    const innerCtx: SegmentContext = {
+      ...ctx,
+      callDepth: (ctx.callDepth ?? 0) + 1,
+      pipelineValues: undefined,
+    };
     const usesItem = /\$(_|psitem)\b/i.test(body);
     if (usesItem && values && values.length > 0) {
       for (const value of values) {
@@ -2917,12 +3634,12 @@ function processScriptBlocks(
         const substituted = body
           .replace(/\$(_|psitem)\.(fullname|path)\b/gi, quoted)
           .replace(/\$(_|psitem)\b/gi, quoted);
-        processChain(state, substituted, { ...ctx, pipelineValues: undefined });
+        processChain(state, substituted, innerCtx);
       }
       return;
     }
     if (body.trim() !== "") {
-      processChain(state, body, { ...ctx, pipelineValues: undefined });
+      processChain(state, body, innerCtx);
     }
   };
 
@@ -2975,6 +3692,7 @@ function processScriptBlocks(
             );
             processChain(state, substituted, {
               ...ctx,
+              callDepth: (ctx.callDepth ?? 0) + 1,
               pipelineValues: undefined,
             });
           }
@@ -2990,15 +3708,38 @@ function processScriptBlocks(
     /(?:^|[\s({;|&=])(invoke-command|icm|start-job)\b/i,
   );
   if (invokeVerb) {
+    const argumentList = segment.match(
+      /-argumentlist(?:[:=]|\s+)\s*(@\([\s\S]*?\)|'[^']*'|"[^"]*"|\S+)/i,
+    );
+    const argTokens = argumentList?.[1]
+      ? (arrayArgItems(argumentList[1])?.map((item) => "'" + item + "'") ??
+        splitArgTokens(argumentList[1]))
+      : [];
     const blocks = bracedBlocks(segment);
     if (blocks.length > 0) {
-      for (const block of blocks) runBody(block.body, null);
+      for (const block of blocks) {
+        runBody(
+          bindPsFunction(
+            extractPsFunction(block.body, undefined, psVars),
+            argTokens,
+            psVars,
+          ),
+          null,
+        );
+      }
       return true;
     }
     const varRef = segment.match(/\$([A-Za-z_][A-Za-z0-9_]*)/);
     const known = varRef?.[1] ? psVars.get(varRef[1].toLowerCase()) : undefined;
     if (known?.kind === "scriptblock") {
-      runBody(known.body, null);
+      runBody(
+        bindPsFunction(
+          extractPsFunction(known.body, undefined, psVars),
+          argTokens,
+          psVars,
+        ),
+        null,
+      );
     } else {
       markOpaque(state);
     }
@@ -3017,7 +3758,14 @@ function processScriptBlocks(
     const varRef = segment.match(/\$([A-Za-z_][A-Za-z0-9_]*)/);
     const known = varRef?.[1] ? psVars.get(varRef[1].toLowerCase()) : undefined;
     if (known?.kind === "scriptblock") {
-      runBody(known.body, ctx.pipelineValues);
+      runBody(
+        bindPsFunction(
+          extractPsFunction(known.body, undefined, psVars),
+          [],
+          psVars,
+        ),
+        ctx.pipelineValues,
+      );
     } else if (KNOWN_PATCH_VERB.test(segment) || ctx.pipelineValues) {
       markOpaque(state);
     } else {
@@ -3030,7 +3778,16 @@ function processScriptBlocks(
   if (callOperator) {
     const blocks = bracedBlocks(segment);
     if (callOperator[1] === "{" && blocks.length > 0) {
-      runBody(blocks[0]?.body ?? "", ctx.pipelineValues);
+      const block = blocks[0];
+      const trailing = block ? segment.slice(block.end + 1) : "";
+      runBody(
+        bindPsFunction(
+          extractPsFunction(block?.body ?? "", undefined, psVars),
+          splitArgTokens(trailing),
+          psVars,
+        ),
+        ctx.pipelineValues,
+      );
       return true;
     }
     const varRef = segment.match(
@@ -3039,7 +3796,14 @@ function processScriptBlocks(
     if (varRef?.[1]) {
       const known = psVars.get(varRef[1].toLowerCase());
       if (known?.kind === "scriptblock") {
-        runBody(known.body, ctx.pipelineValues);
+        runBody(
+          bindPsFunction(
+            extractPsFunction(known.body, undefined, psVars),
+            splitArgTokens(varRef[2] ?? ""),
+            psVars,
+          ),
+          ctx.pipelineValues,
+        );
       } else if (known?.kind === "string") {
         processSegment(state, known.value + (varRef[2] ?? ""), {
           ...ctx,
@@ -3058,7 +3822,16 @@ function processScriptBlocks(
   if (varInvoke?.[1]) {
     const known = psVars.get(varInvoke[1].toLowerCase());
     if (known?.kind === "scriptblock") {
-      runBody(known.body, ctx.pipelineValues);
+      const open = (varInvoke.index ?? 0) + varInvoke[0].length - 1;
+      const call = parseCallArgs(segment, open);
+      runBody(
+        bindPsFunction(
+          extractPsFunction(known.body, undefined, psVars),
+          call?.args ?? [],
+          psVars,
+        ),
+        ctx.pipelineValues,
+      );
     } else if (known?.kind === "string") {
       processChain(state, known.value, {
         ...ctx,
@@ -3070,10 +3843,17 @@ function processScriptBlocks(
     return true;
   }
 
-  const firstToken = segment.trim().split(/\s+/)[0]?.toLowerCase() ?? "";
-  const functionBody = ctx.psFunctions?.get(firstToken);
-  if (functionBody !== undefined) {
-    runBody(functionBody, ctx.pipelineValues);
+  const invocation = segment.match(
+    /^\s*(?:[&.]\s*)?([A-Za-z%][A-Za-z0-9_-]*)([\s\S]*)$/,
+  );
+  const fn = invocation?.[1]
+    ? ctx.psFunctions?.get(invocation[1].toLowerCase())
+    : undefined;
+  if (fn !== undefined) {
+    runBody(
+      bindPsFunction(fn, splitArgTokens(invocation?.[2] ?? ""), psVars),
+      ctx.pipelineValues,
+    );
     return true;
   }
 
@@ -3084,7 +3864,16 @@ function processScriptBlocks(
     KNOWN_PATCH_VERB.test(block.body),
   );
   if (patchBlocks.length > 0) {
-    for (const block of patchBlocks) runBody(block.body, ctx.pipelineValues);
+    for (const block of patchBlocks) {
+      runBody(
+        bindPsFunction(
+          extractPsFunction(block.body, undefined, psVars),
+          [],
+          psVars,
+        ),
+        ctx.pipelineValues,
+      );
+    }
     return true;
   }
   return false;
@@ -3341,7 +4130,7 @@ const KNOWN_ALIAS_TARGETS = new Set([
 function resolveAliasTarget(
   name: string,
   psAliases: Map<string, string | null>,
-  psFunctions: Map<string, string>,
+  psFunctions: Map<string, PsFunction>,
 ): string | null {
   const seen = new Set<string>();
   let current = name.toLowerCase();
@@ -3375,7 +4164,7 @@ function processAliasDefinition(
   ctx: SegmentContext,
 ): boolean {
   const psAliases = ctx.psAliases ?? new Map<string, string | null>();
-  const psFunctions = ctx.psFunctions ?? new Map<string, string>();
+  const psFunctions = ctx.psFunctions ?? new Map<string, PsFunction>();
   const verb = segment.match(
     /^\s*(?:[&.]\s*)?(?:(?:[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)+\\)?)?(set-alias|new-alias|sal|nal|remove-alias|ral)(?=\s|$)/i,
   );
@@ -3505,7 +4294,7 @@ function processSegment(
   // substitution already applied to the instruction.
   const shell = ctx.shell ?? (state.shellPowershell ? "powershell" : "cmd");
   segment = expandShellVars(state, segment, shell);
-  segment = normalizeStringConcat(segment);
+  segment = normalizeStringConcat(segment, state.vars, ctx.psVars);
 
   // Unwrap powershell/cmd wrappers so inner commands keep their order.
   const wrapper = segment.match(
@@ -3604,7 +4393,7 @@ function processSegment(
   // A verb built by string concatenation (& ('wu'+'sa.exe') ...)
   // runs as the joined command; analyze it as such. A leading
   // parenthesized or quoted literal verb is the verb itself.
-  segment = normalizeStringConcat(segment);
+  segment = normalizeStringConcat(segment, state.vars, ctx.psVars);
   segment = segment.replace(
     /^\s*\(\s*(['"])([A-Za-z0-9_.\\/:~-]+)\1\s*\)(?=\s|$)/,
     "$2",
@@ -3622,17 +4411,45 @@ function processSegment(
   // actually runs. An assignment whose right-hand side is a command
   // still executes that command.
   const psVars = ctx.psVars ?? new Map<string, PsVar>();
-  const psFunctions = ctx.psFunctions ?? new Map<string, string>();
+  const psFunctions = ctx.psFunctions ?? new Map<string, PsFunction>();
   const psAliases = ctx.psAliases ?? new Map<string, string | null>();
   const psRemovedAliases = ctx.psRemovedAliases ?? new Set<string>();
   ctx = { ...ctx, psVars, psFunctions, psAliases, psRemovedAliases };
   const functionDef = segment.match(
-    /^\s*function\s+([A-Za-z][A-Za-z0-9_-]*)\s*(?:\([^)]*\))?\s*\{/i,
+    /^\s*function\s+([A-Za-z][A-Za-z0-9_-]*)\s*/i,
   );
   if (functionDef?.[1]) {
+    let rest = segment.slice(functionDef[0].length);
+    let parenDecls: string[] | undefined;
+    if (rest.startsWith("(")) {
+      const call = parseCallArgs(rest, 0);
+      if (call) {
+        parenDecls = call.args;
+        rest = rest.slice(call.end + 1);
+      }
+    }
+    const blocks = bracedBlocks(rest);
+    if (blocks.length > 0 && rest.trimStart().startsWith("{")) {
+      psFunctions.set(
+        functionDef[1].toLowerCase(),
+        extractPsFunction(blocks[0]?.body ?? "", parenDecls, psVars),
+      );
+      return;
+    }
+  }
+  // Set-Item/New-Item function:zap { ... } and $function:zap = { ... }
+  // define the same function in this process.
+  const functionItem =
+    segment.match(
+      /^\s*(?:[&.]\s*)?(?:set-item|si|new-item|ni)\b[\s\S]*?\bfunction:([A-Za-z][A-Za-z0-9_-]*)/i,
+    ) ?? segment.match(/^\s*\$function:([A-Za-z][A-Za-z0-9_-]*)\s*=/i);
+  if (functionItem?.[1]) {
     const blocks = bracedBlocks(segment);
     if (blocks.length > 0) {
-      psFunctions.set(functionDef[1].toLowerCase(), blocks[0]?.body ?? "");
+      psFunctions.set(
+        functionItem[1].toLowerCase(),
+        extractPsFunction(blocks[0]?.body ?? "", undefined, psVars),
+      );
       return;
     }
   }
@@ -3650,6 +4467,26 @@ function processSegment(
     });
     return;
   }
+  // A known literal string/array variable in argument position
+  // names its value: $p='C:\\other\\x.msu'; ri $p deletes
+  // elsewhere and keeps a bound file proven, while the same form
+  // naming the bound file deletes it. A member access ($f.Delete())
+  // keeps the variable form for the .NET receiver handling.
+  segment = segment.replace(
+    /\$([A-Za-z_][A-Za-z0-9_]*)\b(?!\s*[.:[])/g,
+    (whole, name: string) => {
+      const known = psVars.get(name.toLowerCase());
+      if (known?.kind === "string") {
+        return "'" + known.value.replace(/'/g, "''") + "'";
+      }
+      if (known?.kind === "array") {
+        return known.items
+          .map((item) => "'" + item.replace(/'/g, "''") + "'")
+          .join(",");
+      }
+      return whole;
+    },
+  );
   const splat = expandSplats(segment, psVars);
   if (splat.opaque) {
     markOpaque(state);
@@ -3693,7 +4530,7 @@ function processSegment(
   // silent pass. A resolved builder was already folded to its
   // literal above.
   if (
-    /\[\s*(?:system\.)?(?:string|io\s*\.\s*path)\s*\]\s*::\s*(?:concat|join|format|combine|getfullpath)\s*\(/i.test(
+    /\[\s*(?:system\.)?(?:string|io\s*\.\s*path|environment)\s*\]\s*::\s*(?:concat|join|format|combine|getfullpath|changeextension|getextension|getfilenamewithoutextension|getenvironmentvariable|expandenvironmentvariables)\s*\(/i.test(
       segment,
     ) &&
     (KNOWN_PATCH_VERB.test(segment) ||
@@ -4065,7 +4902,7 @@ function processRunHeredocs(
     // One heredoc body is one process: literal assignments and
     // function definitions carry across its lines.
     const psVars = new Map<string, PsVar>();
-    const psFunctions = new Map<string, string>();
+    const psFunctions = new Map<string, PsFunction>();
     const psAliases = new Map<string, string | null>();
     const psRemovedAliases = new Set<string>();
     for (const rawLine of heredoc.body) {
@@ -4119,6 +4956,91 @@ function processCopyHeredoc(
 }
 
 /**
+ * Analyze a RUN exec-form JSON array as the one process it runs.
+ * Joining the array with spaces would lose the argument boundary
+ * around a -Command script, so a definition and its use in that
+ * script (Set-Alias zap Remove-Item; zap ..., function zap
+ * { ... }; zap ..., & ([scriptblock]::Create(...))) would split
+ * across segments and the definition would be lost. The script
+ * argument is therefore analyzed as one PowerShell process,
+ * exactly like the shell-form quoted -Command string, and a
+ * cmd /c argument as one cmd chain. Any other argv is joined
+ * with each argument quoted as one token.
+ */
+function processExecForm(state: StageState, argv: string[]): void {
+  const quoteArg = (arg: string): string =>
+    /^[^\s;|&<>(){}[\]"']+$/.test(arg)
+      ? arg
+      : !arg.includes("'")
+        ? "'" + arg + "'"
+        : '"' + arg + '"';
+  const program = baseName(argv[0] ?? "");
+  if (/^(powershell|pwsh)(\.exe)?$/.test(program)) {
+    for (let i = 1; i < argv.length; i++) {
+      const token = argv[i] ?? "";
+      const commandFlag = token.match(
+        /^-(?:command|comman|comma|comm|com|co|c)(?:[:=]([\s\S]*))?$/i,
+      );
+      if (commandFlag) {
+        const script = [
+          ...(commandFlag[1] ? [commandFlag[1]] : []),
+          ...argv.slice(i + 1),
+        ].join(" ");
+        processChain(state, script, {
+          installUnproven: false,
+          writeUnproven: false,
+          shell: "powershell",
+        });
+        return;
+      }
+      if (/^-(?:encodedcommand|enc|ec|e)(?:[:=]|$)/i.test(token)) {
+        processChain(state, argv.map(quoteArg).join(" "), {
+          installUnproven: false,
+          writeUnproven: false,
+          shell: "powershell",
+        });
+        return;
+      }
+      if (/^-(?:file|f)(?:[:=]|$)/i.test(token)) {
+        // A script file whose content is not in the Dockerfile
+        // may run anything: opaque, never a silent pass.
+        markOpaque(state);
+        return;
+      }
+      if (
+        /^-(?:executionpolicy|windowstyle|version|inputformat|outputformat)$/i.test(
+          token,
+        )
+      ) {
+        i += 1;
+        continue;
+      }
+      if (/^-[A-Za-z]/.test(token)) continue;
+      // A bare script argument runs as PowerShell commands.
+      processChain(state, argv.slice(i).join(" "), {
+        installUnproven: false,
+        writeUnproven: false,
+        shell: "powershell",
+      });
+      return;
+    }
+    return;
+  }
+  if (/^cmd(\.exe)?$/.test(program)) {
+    const at = argv.findIndex((token) => /^\/[ck]$/i.test(token));
+    if (at >= 0) {
+      processChain(state, argv.slice(at + 1).join(" "), {
+        installUnproven: false,
+        writeUnproven: false,
+        shell: "cmd",
+      });
+      return;
+    }
+  }
+  processChain(state, argv.map(quoteArg).join(" "), PROVEN);
+}
+
+/**
  * Parse a Dockerfile into stages with net state. Commands apply in
  * order within a stage: an uninstall negates an earlier install, an
  * overwrite deletes a package binding. Only the final stage ships, so
@@ -4160,6 +5082,7 @@ export function dockerfileStages(content: string): DockerfileStage[] {
         workdirUnknown: false,
         vars: new Map(),
         shellPowershell: false,
+        links: new Map(),
       };
       const parent = [...states]
         .reverse()
@@ -4181,6 +5104,7 @@ export function dockerfileStages(content: string): DockerfileStage[] {
         state.workdir = parent.workdir;
         state.workdirUnknown = parent.workdirUnknown;
         state.shellPowershell = parent.shellPowershell;
+        state.links = new Map(parent.links);
         // ENV persists into the inheriting stage; ARG does not.
         for (const [name, entry] of parent.vars) {
           if (entry.env) state.vars.set(name, { ...entry });
@@ -4252,7 +5176,7 @@ export function dockerfileStages(content: string): DockerfileStage[] {
     }
     const run = text.match(/^RUN\s+(.*)$/i);
     if (!run?.[1]) continue;
-    let body = expandDockerVars(state.vars, run[1].trim());
+    const body = expandDockerVars(state.vars, run[1].trim());
     if (heredocs.length > 0) {
       const beforeMarker = body.split("<<")[0]?.trim() ?? "";
       if (
@@ -4271,13 +5195,22 @@ export function dockerfileStages(content: string): DockerfileStage[] {
       processRunHeredocs(state, body, heredocs);
       continue;
     }
-    if (body.startsWith("[")) {
+    const execBody = body.replace(/^(?:--\S+\s+)+(?=\[)/, "");
+    if (execBody.startsWith("[")) {
       try {
-        const parsed: unknown = JSON.parse(body);
+        const parsed: unknown = JSON.parse(execBody);
         if (Array.isArray(parsed)) {
-          body = parsed
-            .filter((t): t is string => typeof t === "string")
-            .join(" ");
+          if (
+            parsed.length > 0 &&
+            parsed.every((t): t is string => typeof t === "string")
+          ) {
+            processExecForm(state, parsed);
+            continue;
+          }
+          // An exec-form array that is not plain strings cannot be
+          // analyzed as the process it runs.
+          markOpaque(state);
+          continue;
         }
       } catch {
         // Keep the raw body; verb matching still applies.

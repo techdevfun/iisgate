@@ -102,13 +102,24 @@ heredoc, encoded and pipeline form, and `Export-Csv` writing its
 .NET IO equivalents (`[IO.File]::Delete`/`Copy`/`Move`/
 `AppendAllText`/`Create`/`WriteAllText`, `[IO.Directory]::Delete`,
 `(Get-Item <path>).Delete()`) delete or overwrite a binding the
-same way, while read-only members such as `[IO.File]::Exists` do
-not; a destructive .NET call whose target cannot be derived blocks
-a safe verdict. An alias defined in the same command
+same way, including through a type variable
+(`$t=[IO.File]; $t::Delete(...)`) and by reflection
+(`[IO.File].GetMethod('Delete').Invoke(...)`), while read-only
+members such as `[IO.File]::Exists` do not; a destructive .NET
+call whose target cannot be derived blocks a safe verdict. An alias defined in the same command
 (`Set-Alias zap Remove-Item; zap C:\app\update.msu`, including
 `sal`/`New-Alias`, named forms and alias-of-alias) runs its target
 verb and is judged as that verb; an alias whose target cannot be
-derived blocks a safe verdict when invoked.
+derived blocks a safe verdict when invoked. A function defined in
+the same command binds its arguments the same way, in `$args` form
+and in `param($p)` form (`function zap { param($p) ri $p }; zap
+C:\app\update.msu`). RUN exec-form JSON
+(`RUN ["powershell","-Command","Set-Alias zap Remove-Item; zap
+C:\\app\\update.msu"]`) is analyzed as the one process it runs,
+exactly like the shell-form quoted `-Command` string, including a
+`[scriptblock]::Create(...)` handed to `&` or
+`Invoke-Command -ScriptBlock` and an uninstall through a defined
+alias or function on a fixed base tag.
 PowerShell splatting from a literal assignment in the same command
 (`$p=@{Path='C:\app\update.msu'}; ri @p`, `$a=@('/uninstall',
 '/kb:5137284'); wusa.exe @a`) is expanded like the named or
@@ -121,16 +132,20 @@ blocks a safe verdict. A literal scriptblock invocation
 analyzed as the commands it runs, and a path built by string
 concatenation (`ri ('C:\app\upd'+'ate.msu')`) or by a .NET static
 builder (`ri ([string]::Concat('C:\app\upd','ate.msu'))`,
-`ri ([IO.Path]::Combine('C:\app','update.msu'))`) names the joined
-path; a builder or scriptblock payload that cannot be derived
-blocks a safe verdict. A PowerShell backtick
+`ri ([IO.Path]::Combine('C:\app','update.msu'))`,
+`ri ([IO.Path]::ChangeExtension('C:\app\update.txt','msu'))`,
+`ri ([Environment]::GetEnvironmentVariable('SystemDrive') +
+'\app\update.msu')`, where `SystemDrive` is `C:`) names the
+joined path; a builder or scriptblock payload that cannot be
+derived blocks a safe verdict. A PowerShell backtick
 escape inside a verb or argument is unescaped before judging, so
 an escaped uninstall verb still negates; a backtick form that
 cannot be resolved in a command touching the patch state blocks a
 safe verdict. Windows path spellings that name the same file, an
 extended-length prefix, a trailing dot or space, or an admin share
 on this same machine (`\\localhost\C$\app\update.msu`,
-`\\.\C$\...`, `\\127.0.0.1\C$\...`,
+`\\.\C$\...`, `\\127.0.0.1\C$\...`, `\\127.1\C$\...`,
+the single-number decimal form of `127.0.0.1`,
 `\\::1.ipv6-literal.net\C$\...`), are normalized before
 bindings are compared, and writing through an 8.3 short name (for
 example `UPDATE~1.MSU`) deletes a same-directory binding it may
@@ -138,7 +153,10 @@ name. A root-relative (`\app\update.msu`), drive-relative
 (`C:app\update.msu`) or plain relative (`update.msu` with no known
 WORKDIR) write does not prove which file it names, so it deletes
 any binding it may land on instead of posing as an unrelated
-path. Uninstalling through `wmic qfe ... call
+path. A directory link created in the stage (`mklink /J C:\link
+C:\app`, a junction or symbolic link) aliases its target, so a
+later delete, copy or install through `C:\link\update.msu` names
+`C:\app\update.msu`. Uninstalling through `wmic qfe ... call
 uninstall` negates the exact KB, like `wusa /uninstall`. ARG and ENV literals declared in the stage
 are substituted when a COPY/ADD destination, WORKDIR or RUN path is
 judged, so `COPY evil/ ${APP}/` with `ARG APP=C:\app` deletes the

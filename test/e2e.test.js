@@ -841,3 +841,101 @@ test(".NET IO, defined alias, static path and scriptblock traps exit 1", () => {
     assert.equal(JSON.parse(r.stdout).overall, "PATCHED", name);
   }
 });
+
+test("exec-form, param, builder, junction, reflection traps exit 1", () => {
+  const sc =
+    "FROM mcr.microsoft.com/windows/servercore/iis:windowsservercore-ltsc2022\n";
+  const bound = "COPY KB5137287.msu C:\\app\\update.msu\n";
+  const install = "RUN wusa.exe C:\\app\\update.msu /quiet\n";
+  const ps = (inner) => `RUN powershell -Command "${inner}"\n`;
+  const exec = (...argv) => "RUN " + JSON.stringify(argv) + "\n";
+  const cases = {
+    "exec-form Set-Alias": exec(
+      "powershell",
+      "-Command",
+      "Set-Alias zap Remove-Item; zap C:\\app\\update.msu",
+    ),
+    "exec-form function": exec(
+      "powershell",
+      "-Command",
+      "function zap { ri $args }; zap C:\\app\\update.msu",
+    ),
+    "exec-form scriptblock Create via call operator": exec(
+      "powershell",
+      "-Command",
+      "& ([scriptblock]::Create('ri C:\\app\\update.msu'))",
+    ),
+    "exec-form scriptblock Create via Invoke-Command": exec(
+      "powershell",
+      "-Command",
+      "Invoke-Command -ScriptBlock ([scriptblock]::Create('ri C:\\app\\update.msu'))",
+    ),
+    "function param": ps(
+      "function zap { param($p) ri $p }; zap C:\\app\\update.msu",
+    ),
+    "ChangeExtension path": ps(
+      "ri ([IO.Path]::ChangeExtension('C:\\app\\update.txt','msu'))",
+    ),
+    "GetEnvironmentVariable path": ps(
+      "ri ([Environment]::GetEnvironmentVariable('SystemDrive') + '\\app\\update.msu')",
+    ),
+    "mklink junction":
+      "RUN mklink /J C:\\link C:\\app && del C:\\link\\update.msu\n",
+    "type variable delete": ps(
+      "$t=[IO.File]; $t::Delete('C:\\app\\update.msu')",
+    ),
+    "reflection delete": ps(
+      "[IO.File].GetMethod('Delete').Invoke($null,@('C:\\app\\update.msu'))",
+    ),
+    "UNC 127.1 admin share": "RUN ri \\\\127.1\\C$\\app\\update.msu\n",
+    "UNC decimal-IP admin share":
+      "RUN ri \\\\" + "2130706" + "433\\C$\\app\\update.msu\n",
+  };
+  for (const [name, line] of Object.entries(cases)) {
+    const dir = tempTree({ Dockerfile: sc + bound + line + install });
+    const r = run(["scan", dir, "--json"]);
+    assert.equal(r.code, 1, name);
+    assert.equal(JSON.parse(r.stdout).overall, "AT-RISK", name);
+  }
+  const fixed =
+    "FROM mcr.microsoft.com/dotnet/framework/aspnet:4.8.1-windowsservercore-ltsc2022-20261208\n";
+  const fixedDir = tempTree({
+    Dockerfile:
+      fixed +
+      exec(
+        "powershell",
+        "-Command",
+        "Set-Alias zap wusa.exe; zap /uninstall /kb:5137284",
+      ),
+  });
+  const fixedRun = run(["scan", fixedDir, "--json"]);
+  assert.equal(fixedRun.code, 1, "exec-form fixed-tag alias uninstall");
+  assert.equal(JSON.parse(fixedRun.stdout).overall, "AT-RISK");
+  const controls = {
+    "exec-form alias elsewhere": exec(
+      "powershell",
+      "-Command",
+      "Set-Alias zap Remove-Item; zap C:\\other\\x.msu",
+    ),
+    "function param elsewhere": ps(
+      "function zap { param($p) ri $p }; zap C:\\other\\x.msu",
+    ),
+    "ChangeExtension elsewhere": ps(
+      "ri ([IO.Path]::ChangeExtension('C:\\other\\x.txt','msu'))",
+    ),
+    "GetEnvironmentVariable elsewhere": ps(
+      "ri ([Environment]::GetEnvironmentVariable('SystemDrive') + '\\other\\x.msu')",
+    ),
+    "mklink junction elsewhere":
+      "RUN mklink /J C:\\link C:\\other && del C:\\link\\x.msu\n",
+    "reflection exists": ps(
+      "[IO.File].GetMethod('Exists').Invoke($null,@('C:\\app\\update.msu'))",
+    ),
+  };
+  for (const [name, line] of Object.entries(controls)) {
+    const dir = tempTree({ Dockerfile: sc + bound + line + install });
+    const r = run(["scan", dir, "--json"]);
+    assert.equal(r.code, 0, name);
+    assert.equal(JSON.parse(r.stdout).overall, "PATCHED", name);
+  }
+});

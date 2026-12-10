@@ -1817,3 +1817,131 @@ test(".NET IO verbs, defined aliases, static paths, scriptblock Create", () => {
     );
   }
 });
+
+test("exec-form parity, function param, static builders, links, reflection", () => {
+  const sc =
+    "FROM mcr.microsoft.com/windows/servercore/iis:windowsservercore-ltsc2022\n";
+  const bound = "COPY KB5137287.msu C:\\app\\update.msu\n";
+  const install = "RUN wusa.exe C:\\app\\update.msu /quiet\n";
+  const ps = (inner) => `RUN powershell -Command "${inner}"\n`;
+  const exec = (...argv) => "RUN " + JSON.stringify(argv) + "\n";
+  for (const run of [
+    // RUN exec-form JSON analyzes one process like shell-form:
+    // alias/function definitions and scriptblock Create wrappers.
+    exec(
+      "powershell",
+      "-Command",
+      "Set-Alias zap Remove-Item; zap C:\\app\\update.msu",
+    ),
+    exec("powershell", "-Command", "sal zap ri; zap C:\\app\\update.msu"),
+    exec(
+      "powershell",
+      "-Command",
+      "function zap { ri $args }; zap C:\\app\\update.msu",
+    ),
+    exec(
+      "powershell",
+      "-Command",
+      "& ([scriptblock]::Create('ri C:\\app\\update.msu'))",
+    ),
+    exec(
+      "powershell",
+      "-Command",
+      "Invoke-Command -ScriptBlock ([scriptblock]::Create('ri C:\\app\\update.msu'))",
+    ),
+    exec("cmd", "/c", "mklink /J C:\\link C:\\app && del C:\\link\\update.msu"),
+    // Function param() binds its argument in every form.
+    ps("function zap { param($p) ri $p }; zap C:\\app\\update.msu"),
+    ps("function zap { param($p) ri $p }; zap -p C:\\app\\update.msu"),
+    ps("function zap($p) { ri $p }; zap C:\\app\\update.msu"),
+    exec(
+      "powershell",
+      "-Command",
+      "function zap { param($p) ri $p }; zap C:\\app\\update.msu",
+    ),
+    "RUN powershell -Command <<EOF\nfunction zap { param($p) ri $p }\nzap C:\\app\\update.msu\nEOF\n",
+    ps("& { param($p) ri $p } C:\\app\\update.msu"),
+    ps("Set-Item function:zap { param($p) ri $p }; zap C:\\app\\update.msu"),
+    // Remaining .NET static builders fold to the literal path.
+    ps("ri ([IO.Path]::ChangeExtension('C:\\app\\update.txt','msu'))"),
+    ps(
+      "ri ([Environment]::GetEnvironmentVariable('SystemDrive') + '\\app\\update.msu')",
+    ),
+    ps(
+      "ri ([Environment]::ExpandEnvironmentVariables('%SystemDrive%\\app\\update.msu'))",
+    ),
+    // Residual forms: junction, type variable, reflection, UNC.
+    "RUN mklink /J C:\\link C:\\app && del C:\\link\\update.msu\n",
+    ps(
+      "New-Item -ItemType Junction -Path C:\\link -Target C:\\app; ri C:\\link\\update.msu",
+    ),
+    ps("$t=[IO.File]; $t::Delete('C:\\app\\update.msu')"),
+    ps(
+      "[IO.File].GetMethod('Delete',[type[]]@([string])).Invoke($null,@('C:\\app\\update.msu'))",
+    ),
+    ps(
+      "$m=[IO.File].GetMethod('Delete'); $m.Invoke($null,@('C:\\app\\update.msu'))",
+    ),
+    "RUN ri \\\\127.1\\C$\\app\\update.msu\n",
+    "RUN ri \\\\" + "2130706" + "433\\C$\\app\\update.msu\n",
+  ]) {
+    const df = sc + bound + run + install;
+    assert.deepEqual(dockerfileKbInstalls(df), [], run);
+    assert.equal(judgeDockerfile(df).verdict, "AT-RISK", run);
+  }
+  // Exec-form uninstall through a defined alias/function negates
+  // the fixed tag, like shell-form.
+  for (const run of [
+    exec(
+      "powershell",
+      "-Command",
+      "Set-Alias zap wusa.exe; zap /uninstall /kb:5137284",
+    ),
+    exec(
+      "powershell",
+      "-Command",
+      "function zap { wusa.exe /uninstall /kb:5137284 }; zap",
+    ),
+    ps(
+      "ri ([Environment]::GetEnvironmentVariable('Whatever') + '\\app\\update.msu')",
+    ),
+  ]) {
+    assert.equal(judgeDockerfile(FIXED481 + run).verdict, "AT-RISK", run);
+  }
+  // Controls: the same forms elsewhere keep PATCHED.
+  for (const run of [
+    exec(
+      "powershell",
+      "-Command",
+      "Set-Alias zap Remove-Item; zap C:\\other\\x.msu",
+    ),
+    exec(
+      "powershell",
+      "-Command",
+      "function zap { ri $args }; zap C:\\other\\x.msu",
+    ),
+    exec(
+      "powershell",
+      "-Command",
+      "& ([scriptblock]::Create('ri C:\\other\\x.msu'))",
+    ),
+    ps("function zap { param($p) ri $p }; zap C:\\other\\x.msu"),
+    ps("ri ([IO.Path]::ChangeExtension('C:\\other\\x.txt','msu'))"),
+    ps(
+      "ri ([Environment]::GetEnvironmentVariable('SystemDrive') + '\\other\\x.msu')",
+    ),
+    "RUN mklink /J C:\\link C:\\other && del C:\\link\\x.msu\n",
+    "RUN mklink /H C:\\link.msu C:\\app\\update.msu && del C:\\link.msu\n",
+    ps("$t=[IO.File]; $t::Delete('C:\\other\\x.msu')"),
+    ps("$t=[IO.File]; $t::Exists('C:\\app\\update.msu')"),
+    ps("[IO.File].GetMethod('Exists').Invoke($null,@('C:\\app\\update.msu'))"),
+    ps("[IO.File].GetMethod('Delete').Invoke($null,@('C:\\other\\x.msu'))"),
+    "RUN ri \\\\" + "3232235" + "521\\C$\\app\\update.msu\n",
+  ]) {
+    assert.deepEqual(
+      dockerfileKbInstalls(sc + bound + run + install),
+      ["KB5137287"],
+      run,
+    );
+  }
+});
