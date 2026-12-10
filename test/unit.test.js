@@ -1708,3 +1708,112 @@ test("root-relative, drive-relative, relative and UNC-self paths hit bindings", 
     ["KB5137287"],
   );
 });
+
+test(".NET IO verbs, defined aliases, static paths, scriptblock Create", () => {
+  const sc =
+    "FROM mcr.microsoft.com/windows/servercore/iis:windowsservercore-ltsc2022\n";
+  const bound = "COPY KB5137287.msu C:\\app\\update.msu\n";
+  const install = "RUN wusa.exe C:\\app\\update.msu /quiet\n";
+  const ps = (inner) => `RUN powershell -Command "${inner}"\n`;
+  for (const run of [
+    ps("[IO.File]::Delete('C:\\app\\update.msu')"),
+    ps("[System.IO.File]::Delete('C:\\app\\update.msu')"),
+    ps("[IO.File]::Copy('C:\\evil.msu','C:\\app\\update.msu',$true)"),
+    ps("[IO.File]::Move('C:\\evil.msu','C:\\app\\update.msu',$true)"),
+    ps("[IO.File]::AppendAllText('C:\\app\\update.msu','evil')"),
+    ps("[IO.File]::AppendAllLines('C:\\app\\update.msu',@('evil'))"),
+    ps("[IO.File]::Create('C:\\app\\update.msu')"),
+    ps("[IO.File]::CreateText('C:\\app\\update.msu')"),
+    ps("[IO.File]::WriteAllLines('C:\\app\\update.msu',@('evil'))"),
+    ps(
+      "[IO.File]::Replace('C:\\evil.msu','C:\\app\\update.msu','C:\\bak.msu')",
+    ),
+    ps("[IO.File]::OpenWrite('C:\\app\\update.msu')"),
+    ps("[IO.Directory]::Delete('C:\\app',$true)"),
+    ps("[IO.Directory]::Move('C:\\app','C:\\other')"),
+    ps("(Get-Item 'C:\\app\\update.msu').Delete()"),
+    ps("(gi 'C:\\app\\update.msu').Delete()"),
+    ps("[IO.FileInfo]::new('C:\\app\\update.msu').Delete()"),
+    ps("(New-Object IO.FileInfo 'C:\\app\\update.msu').Delete()"),
+    ps("$f=Get-Item 'C:\\app\\update.msu'; $f.Delete()"),
+    ps(
+      "[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile('C:\\app\\update.msu')",
+    ),
+    ps("[IO.StreamWriter]::new('C:\\app\\update.msu')"),
+    // An alias defined in the same process runs its target verb,
+    // including sal/nal, named forms and alias-of-alias.
+    ps("Set-Alias zap Remove-Item; zap C:\\app\\update.msu"),
+    ps("sal zap Remove-Item; zap C:\\app\\update.msu"),
+    ps("New-Alias zap Remove-Item; zap C:\\app\\update.msu"),
+    ps("nal zap Remove-Item; zap C:\\app\\update.msu"),
+    ps("Set-Alias -Name zap -Value Remove-Item; zap C:\\app\\update.msu"),
+    ps("Set-Alias zap ri; zap C:\\app\\update.msu"),
+    ps(
+      "Set-Alias zap Remove-Item; Set-Alias zap2 zap; zap2 C:\\app\\update.msu",
+    ),
+    ps("Set-Alias zap sc; zap C:\\app\\update.msu evil"),
+    ps(
+      "$p=@{Name='zap';Value='Remove-Item'}; Set-Alias @p; zap C:\\app\\update.msu",
+    ),
+    // .NET static string/path builders name the joined path.
+    ps("ri ([string]::Concat('C:\\app\\upd','ate.msu'))"),
+    ps("ri ([string]::Join('',@('C:\\app\\upd','ate.msu')))"),
+    ps("ri ([IO.Path]::Combine('C:\\app','update.msu'))"),
+    ps("ri ([IO.Path]::GetFullPath('C:\\app\\update.msu'))"),
+    ps("ri ([string]::Format('C:\\app\\{0}','update.msu'))"),
+    ps("$p=[IO.Path]::Combine('C:\\app','update.msu'); ri $p"),
+    // [scriptblock]::Create(...).Invoke() runs its literal payload.
+    ps("[scriptblock]::Create('ri C:\\app\\update.msu').Invoke()"),
+    ps("[scriptblock]::Create('ri '+'C:\\app\\update.msu').Invoke()"),
+    ps("$sb=[scriptblock]::Create('ri C:\\app\\update.msu'); & $sb"),
+    ps("$sb=[scriptblock]::Create('ri C:\\app\\update.msu'); $sb.Invoke()"),
+    // IPv6 loopback and 0.0.0.0 admin shares name the local drive.
+    "RUN ri \\\\::1.ipv6-literal.net\\C$\\app\\update.msu\n",
+    "RUN ri \\\\0.0.0.0\\C$\\app\\update.msu\n",
+  ]) {
+    const df = sc + bound + run + install;
+    assert.deepEqual(dockerfileKbInstalls(df), [], run);
+    assert.equal(judgeDockerfile(df).verdict, "AT-RISK", run);
+  }
+  // Underivable destructive forms block a safe verdict outright,
+  // even on a fixed base tag.
+  for (const run of [
+    ps("[IO.File]::Delete($x)"),
+    ps("Set-Alias zap $x; zap C:\\app\\update.msu"),
+    ps("ri ([string]::Concat('C:\\app\\upd',$x))"),
+    ps("[scriptblock]::Create($x).Invoke()"),
+  ]) {
+    assert.equal(judgeDockerfile(FIXED481 + run).verdict, "AT-RISK", run);
+  }
+  assert.equal(
+    judgeDockerfile(
+      FIXED481 + ps("Set-Alias zap wusa; zap /uninstall /kb:5137284"),
+    ).verdict,
+    "AT-RISK",
+  );
+  // Controls: the same forms elsewhere, read-only .NET members, an
+  // unused or benign alias and a benign scriptblock keep PATCHED.
+  for (const run of [
+    ps("[IO.File]::Delete('C:\\other\\x.msu')"),
+    ps("[IO.File]::Exists('C:\\app\\update.msu')"),
+    ps("[IO.File]::ReadAllText('C:\\app\\update.msu')"),
+    ps("[IO.File]::Copy('C:\\evil.msu','C:\\other\\x.msu',$true)"),
+    ps("(Get-Item 'C:\\other\\x.msu').Delete()"),
+    ps("Set-Alias zap Remove-Item; zap C:\\other\\x.msu"),
+    ps("Set-Alias zap Remove-Item"),
+    ps("Set-Alias zap Write-Host; zap hello"),
+    ps("Remove-Alias ri; ri C:\\app\\update.msu"),
+    ps("ri ([string]::Concat('C:\\other\\upd','ate.msu'))"),
+    ps("ri ([IO.Path]::Combine('C:\\other','x.msu'))"),
+    ps("[scriptblock]::Create('ri C:\\other\\x.msu').Invoke()"),
+    ps("[scriptblock]::Create('Write-Host hello').Invoke()"),
+    "RUN ri \\\\server01\\C$\\app\\update.msu\n",
+    "RUN ri \\\\::1.ipv6-literal.net\\D$\\app\\update.msu\n",
+  ]) {
+    assert.deepEqual(
+      dockerfileKbInstalls(sc + bound + run + install),
+      ["KB5137287"],
+      run,
+    );
+  }
+});

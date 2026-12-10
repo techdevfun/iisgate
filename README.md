@@ -98,7 +98,17 @@ destination directory. The standard PowerShell aliases of those
 write verbs (`rni`, `mi`, `ri`, `cpi`, `sc`, `ac`, `irm`, `epcsv`
 and the rest) are treated as the full cmdlet, in named, positional,
 heredoc, encoded and pipeline form, and `Export-Csv` writing its
-`-Path` file deletes a binding there exactly like `Out-File`.
+`-Path` file deletes a binding there exactly like `Out-File`. The
+.NET IO equivalents (`[IO.File]::Delete`/`Copy`/`Move`/
+`AppendAllText`/`Create`/`WriteAllText`, `[IO.Directory]::Delete`,
+`(Get-Item <path>).Delete()`) delete or overwrite a binding the
+same way, while read-only members such as `[IO.File]::Exists` do
+not; a destructive .NET call whose target cannot be derived blocks
+a safe verdict. An alias defined in the same command
+(`Set-Alias zap Remove-Item; zap C:\app\update.msu`, including
+`sal`/`New-Alias`, named forms and alias-of-alias) runs its target
+verb and is judged as that verb; an alias whose target cannot be
+derived blocks a safe verdict when invoked.
 PowerShell splatting from a literal assignment in the same command
 (`$p=@{Path='C:\app\update.msu'}; ri @p`, `$a=@('/uninstall',
 '/kb:5137284'); wusa.exe @a`) is expanded like the named or
@@ -106,17 +116,22 @@ positional arguments it stands for, for every verb above; a splat
 that cannot be resolved in a command touching the patch state
 blocks a safe verdict. A literal scriptblock invocation
 (`Invoke-Command -ScriptBlock { ri C:\app\update.msu }`, a pipeline
-`ForEach-Object { ri $_ }`, `foreach ($f in ...) { ri $f }`) is
+`ForEach-Object { ri $_ }`, `foreach ($f in ...) { ri $f }`,
+`[scriptblock]::Create('ri C:\app\update.msu').Invoke()`) is
 analyzed as the commands it runs, and a path built by string
-concatenation (`ri ('C:\app\upd'+'ate.msu')`) names the joined
-path. A PowerShell backtick
+concatenation (`ri ('C:\app\upd'+'ate.msu')`) or by a .NET static
+builder (`ri ([string]::Concat('C:\app\upd','ate.msu'))`,
+`ri ([IO.Path]::Combine('C:\app','update.msu'))`) names the joined
+path; a builder or scriptblock payload that cannot be derived
+blocks a safe verdict. A PowerShell backtick
 escape inside a verb or argument is unescaped before judging, so
 an escaped uninstall verb still negates; a backtick form that
 cannot be resolved in a command touching the patch state blocks a
 safe verdict. Windows path spellings that name the same file, an
 extended-length prefix, a trailing dot or space, or an admin share
 on this same machine (`\\localhost\C$\app\update.msu`,
-`\\.\C$\...`, `\\127.0.0.1\C$\...`), are normalized before
+`\\.\C$\...`, `\\127.0.0.1\C$\...`,
+`\\::1.ipv6-literal.net\C$\...`), are normalized before
 bindings are compared, and writing through an 8.3 short name (for
 example `UPDATE~1.MSU`) deletes a same-directory binding it may
 name. A root-relative (`\app\update.msu`), drive-relative

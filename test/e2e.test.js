@@ -790,3 +790,54 @@ test("splat, concat-path, scriptblock, Export-Csv and path traps exit 1", () => 
     assert.equal(JSON.parse(r.stdout).overall, "PATCHED", name);
   }
 });
+
+test(".NET IO, defined alias, static path and scriptblock traps exit 1", () => {
+  const sc =
+    "FROM mcr.microsoft.com/windows/servercore/iis:windowsservercore-ltsc2022\n";
+  const bound = "COPY KB5137287.msu C:\\app\\update.msu\n";
+  const install = "RUN wusa.exe C:\\app\\update.msu /quiet\n";
+  const ps = (inner) => `RUN powershell -Command "${inner}"\n`;
+  const cases = {
+    "IO File Delete": ps("[IO.File]::Delete('C:\\app\\update.msu')"),
+    "IO File Copy": ps(
+      "[IO.File]::Copy('C:\\evil.msu','C:\\app\\update.msu',$true)",
+    ),
+    "IO Directory Delete": ps("[IO.Directory]::Delete('C:\\app',$true)"),
+    "Get-Item Delete": ps("(Get-Item 'C:\\app\\update.msu').Delete()"),
+    "Set-Alias zap": ps("Set-Alias zap Remove-Item; zap C:\\app\\update.msu"),
+    "sal alias of alias": ps(
+      "sal zap ri; Set-Alias zap2 zap; zap2 C:\\app\\update.msu",
+    ),
+    "string Concat path": ps("ri ([string]::Concat('C:\\app\\upd','ate.msu'))"),
+    "IO Path Combine": ps("ri ([IO.Path]::Combine('C:\\app','update.msu'))"),
+    "scriptblock Create Invoke": ps(
+      "[scriptblock]::Create('ri C:\\app\\update.msu').Invoke()",
+    ),
+    "UNC ipv6-literal admin share":
+      "RUN ri \\\\::1.ipv6-literal.net\\C$\\app\\update.msu\n",
+  };
+  for (const [name, line] of Object.entries(cases)) {
+    const dir = tempTree({ Dockerfile: sc + bound + line + install });
+    const r = run(["scan", dir, "--json"]);
+    assert.equal(r.code, 1, name);
+    assert.equal(JSON.parse(r.stdout).overall, "AT-RISK", name);
+  }
+  const controls = {
+    "IO File Delete elsewhere": ps("[IO.File]::Delete('C:\\other\\x.msu')"),
+    "IO File Exists": ps("[IO.File]::Exists('C:\\app\\update.msu')"),
+    "defined alias elsewhere": ps(
+      "Set-Alias zap Remove-Item; zap C:\\other\\x.msu",
+    ),
+    "defined alias unused": ps("Set-Alias zap Remove-Item"),
+    "Concat elsewhere": ps("ri ([string]::Concat('C:\\other\\upd','ate.msu'))"),
+    "scriptblock Create elsewhere": ps(
+      "[scriptblock]::Create('ri C:\\other\\x.msu').Invoke()",
+    ),
+  };
+  for (const [name, line] of Object.entries(controls)) {
+    const dir = tempTree({ Dockerfile: sc + bound + line + install });
+    const r = run(["scan", dir, "--json"]);
+    assert.equal(r.code, 0, name);
+    assert.equal(JSON.parse(r.stdout).overall, "PATCHED", name);
+  }
+});

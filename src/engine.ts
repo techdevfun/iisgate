@@ -391,7 +391,8 @@ function restoreEscaped(text: string): string {
  * of the same file are folded together: an extended-length or device
  * prefix (\\?\C:\..., \\.\C:\..., \\?\UNC\server\share\...) names the
  * plain path, an admin share on this same machine
- * (\\localhost\C$\..., \\.\C$\..., \\127.0.0.1\C$\...) names the local
+ * (\\localhost\C$\..., \\.\C$\..., \\127.0.0.1\C$\...,
+ * \\::1.ipv6-literal.net\C$\..., \\0.0.0.0\C$\...) names the local
  * drive path, and Win32 strips a trailing dot or space from every
  * path component, so update.msu. is update.msu. A root-relative path
  * (\app\update.msu) keeps its leading slash with no drive, a
@@ -412,7 +413,7 @@ function normalizePath(raw: string, workdir: string): string {
   // Admin share on this machine names the local drive path. An admin
   // share on another host is a different machine and stays distinct.
   const selfShare = path.match(
-    /^\/\/(?:localhost|\.|127\.0\.0\.1)\/([a-z])\$(?=\/|$)/,
+    /^\/\/(?:localhost\.?|\.|127(?:\.\d{1,3}){3}|0\.0\.0\.0|::1\.ipv6-literal\.net)\/([a-z])\$(?=\/|$)/,
   );
   if (selfShare?.[1]) {
     path = selfShare[1] + ":" + path.slice(selfShare[0].length);
@@ -1149,6 +1150,252 @@ function processRen(
 }
 
 /**
+ * .NET IO file verbs delete or overwrite a binding exactly like
+ * their cmdlet equivalents: [IO.File]::Delete/Copy/Move/
+ * AppendAllText/Create/WriteAllText/Replace/OpenWrite,
+ * [IO.Directory]::Delete/Move, the VisualBasic FileSystem
+ * DeleteFile/CopyFile/MoveFile family, an instance
+ * (Get-Item <path>).Delete()/MoveTo()/CopyTo(), a FileInfo/
+ * DirectoryInfo/StreamWriter/FileStream construction, and a known
+ * path variable's .Delete(). Read-only members (Exists,
+ * ReadAllText, OpenRead) write nothing and are left alone. A
+ * destructive call whose target cannot be derived is opaque: it
+ * may land on any bound file, so it blocks a safe verdict instead
+ * of passing unexamined. Returns true when handled here.
+ */
+function processDotNetIo(
+  state: StageState,
+  segment: string,
+  writeUnproven: boolean,
+  psVars?: Map<string, PsVar>,
+): boolean {
+  const argValue = (arg: string | undefined): string | null =>
+    arg === undefined ? null : literalCallArg(arg, psVars);
+  // Copy/move semantics shared by the static and instance forms:
+  // the destination takes the source binding (or none, when the
+  // write may never have run); a move also clears the source.
+  const applyCopyMove = (
+    source: string | null,
+    dest: string | null,
+    isMove: boolean,
+    isDirectory: boolean,
+  ): void => {
+    if (dest === null || dest === "") {
+      markOpaque(state);
+      return;
+    }
+    if (isDirectory) {
+      clearBindingsUnder(state, dest);
+      if (isMove) {
+        if (source === null) markOpaque(state);
+        else clearBindingsUnder(state, source);
+      }
+      return;
+    }
+    const kb =
+      writeUnproven || source === null
+        ? null
+        : (kbInText(source) ?? lookupBinding(state, source) ?? null);
+    setBinding(state, dest, kb);
+    if (isMove) {
+      if (source === null) markOpaque(state);
+      else {
+        setBinding(state, source, null);
+        if (kb) {
+          state.stage.overwrittenKbs = state.stage.overwrittenKbs.filter(
+            (k) => k !== kb,
+          );
+        }
+      }
+    }
+  };
+  const applyDelete = (target: string | null): void => {
+    if (target === null || target === "") markOpaque(state);
+    else clearBindingsUnder(state, target);
+  };
+  const applyOverwrite = (target: string | null): void => {
+    if (target === null || target === "") markOpaque(state);
+    else setBinding(state, target, null);
+  };
+
+  let handled = false;
+  // Static [IO.File]/[System.IO.Directory] and FileSystem calls.
+  const staticCall =
+    /\[\s*(?:system\.)?(?:io\s*\.\s*(file|directory)|microsoft\.visualbasic\.fileio\.filesystem|visualbasic\.fileio\.filesystem)\s*\]\s*::\s*([a-z]+)\s*\(/gi;
+  for (const match of segment.matchAll(staticCall)) {
+    const kind = (match[1] ?? "file").toLowerCase();
+    const method = (match[2] ?? "").toLowerCase();
+    const open = (match.index ?? 0) + match[0].length - 1;
+    const call = parseCallArgs(segment, open);
+    if (!call) {
+      if (
+        /^(delete|copy|move|append|create|write|replace|openwrite|deletefile|copyfile|movefile|renamefile|deletedirectory|copydirectory|movedirectory|renamedirectory)/.test(
+          method,
+        )
+      ) {
+        markOpaque(state);
+        handled = true;
+      }
+      continue;
+    }
+    const args = call.args;
+    if (
+      method === "delete" ||
+      method === "deletefile" ||
+      method === "deletedirectory"
+    ) {
+      applyDelete(argValue(args[0]));
+      handled = true;
+    } else if (
+      method === "copy" ||
+      method === "copyfile" ||
+      method === "copydirectory"
+    ) {
+      applyCopyMove(
+        argValue(args[0]),
+        argValue(args[1]),
+        false,
+        kind === "directory" || method === "copydirectory",
+      );
+      handled = true;
+    } else if (
+      method === "move" ||
+      method === "movefile" ||
+      method === "movedirectory"
+    ) {
+      applyCopyMove(
+        argValue(args[0]),
+        argValue(args[1]),
+        true,
+        kind === "directory" || method === "movedirectory",
+      );
+      handled = true;
+    } else if (method === "renamefile" || method === "renamedirectory") {
+      // RenameFile(source, newName): the bound file leaves its path.
+      const source = argValue(args[0]);
+      const newName = argValue(args[1]);
+      if (source === null) markOpaque(state);
+      else {
+        const kb = lookupBinding(state, source);
+        clearBindingsUnder(state, source);
+        if (kb && newName && !/[\\/]/.test(newName)) {
+          const dir = source.replace(/[\\/][^\\/]*$/, "");
+          setBinding(state, dir === source ? newName : dir + "/" + newName, kb);
+          state.stage.overwrittenKbs = state.stage.overwrittenKbs.filter(
+            (k) => k !== kb,
+          );
+        }
+      }
+      handled = true;
+    } else if (
+      /^(appendalltext|appendalllines|appendtext|create|createtext|writealltext|writeallbytes|writealllines|openwrite|encrypt|decrypt)$/.test(
+        method,
+      )
+    ) {
+      applyOverwrite(argValue(args[0]));
+      handled = true;
+    } else if (method === "replace") {
+      // Replace(source, destination, backup): destination takes the
+      // source content, the backup file is overwritten too.
+      applyCopyMove(argValue(args[0]), argValue(args[1]), false, false);
+      if (args[2] !== undefined && !/^\$null$/i.test(args[2].trim())) {
+        applyOverwrite(argValue(args[2]));
+      }
+      handled = true;
+    } else if (method === "open") {
+      // File.Open(path, mode): Create/CreateNew/Append/Truncate
+      // write; Open/OpenOrCreate may only read. An underivable
+      // mode in a file call is treated as a write.
+      const mode = (args[1] ?? "").toLowerCase();
+      if (
+        /openread|openorcreate/.test(mode) &&
+        !/create(?!or)/.test(mode.replace("openorcreate", ""))
+      ) {
+        // read-only open: writes nothing
+      } else if (args[1] === undefined) {
+        // File.Open(path) is not a real overload; leave it alone.
+      } else {
+        applyOverwrite(argValue(args[0]));
+        handled = true;
+      }
+    }
+    // Exists/ReadAllText/OpenRead/OpenText/GetAttributes and
+    // Directory.CreateDirectory/GetFiles write nothing here.
+  }
+  if (handled) return true;
+
+  // Instance form with a literal receiver path:
+  // (Get-Item 'C:\app\update.msu').Delete(),
+  // ([IO.FileInfo]'C:\app\update.msu').Delete(),
+  // [IO.FileInfo]::new('C:\app\update.msu').MoveTo('...'),
+  // (New-Object IO.FileInfo 'C:\app\update.msu').Delete().
+  const instanceCall =
+    /(?:\(\s*(?:get-item|get-childitem|gi|gci)\s+(?:-(?:path|literalpath)\s+)?(['"]?)([^\s'")]+)\1\s*\)|\(\s*\[\s*(?:system\.)?io\s*\.\s*(?:fileinfo|directoryinfo)\s*\]\s*(['"])([^'"]+)\3\s*\)|\[\s*(?:system\.)?io\s*\.\s*(fileinfo|directoryinfo)\s*\]\s*::\s*new\s*\(\s*(['"])([^'"]+)\6\s*\)|\(\s*new-object\s+(?:system\.)?io\s*\.\s*(fileinfo|directoryinfo)\s+(?:\(\s*)?(['"])([^'"]+)\9\s*\)?\s*\))\s*\.\s*(delete|moveto|copyto|create|openwrite|appendtext|createtext)\s*\(/gi;
+  for (const match of segment.matchAll(instanceCall)) {
+    const receiver = match[2] ?? match[4] ?? match[7] ?? match[10] ?? "";
+    const isDirectory =
+      /directoryinfo/i.test(match[0]) &&
+      !/fileinfo/i.test(match[0].replace(/directoryinfo/gi, ""));
+    const method = (match[11] ?? "").toLowerCase();
+    const open = (match.index ?? 0) + match[0].length - 1;
+    const call = parseCallArgs(segment, open);
+    const dest = call ? argValue(call.args[0]) : null;
+    if (method === "delete") applyDelete(receiver);
+    else if (method === "moveto") {
+      applyCopyMove(receiver, dest, true, isDirectory);
+    } else if (method === "copyto") {
+      applyCopyMove(receiver, dest, false, isDirectory);
+    } else applyOverwrite(receiver);
+    handled = true;
+  }
+  if (handled) return true;
+
+  // Constructing a writer truncates or appends its path:
+  // [IO.StreamWriter]::new('...'), New-Object IO.StreamWriter '...',
+  // [IO.FileStream]::new('...', [IO.FileMode]::Create).
+  const writerCall =
+    /(?:\[\s*(?:system\.)?io\s*\.\s*(streamwriter|filestream)\s*\]\s*::\s*new|new-object\s+(?:system\.)?io\s*\.\s*(streamwriter|filestream))\s*\(?\s*(['"]?)([^\s'"),]+)\3/gi;
+  for (const match of segment.matchAll(writerCall)) {
+    const kind = (match[1] ?? match[2] ?? "").toLowerCase();
+    const rest = segment.slice((match.index ?? 0) + match[0].length);
+    if (
+      kind === "filestream" &&
+      /filemode\]?\s*::\s*(open|openorcreate)\b/i.test(rest) &&
+      !/filemode\]?\s*::\s*(create|append|truncate)/i.test(rest)
+    ) {
+      continue;
+    }
+    applyOverwrite(match[4] ?? null);
+    handled = true;
+  }
+  if (handled) return true;
+
+  // A variable receiver: $f.Delete() where $f was assigned a
+  // literal path (or a Get-Item/FileInfo of one) deletes that
+  // path; an underivable receiver may delete any bound file.
+  const varCall = segment.match(
+    /^\s*\$([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*(delete|moveto|copyto|create|openwrite|appendtext|createtext)\s*\(([\s\S]*)\)\s*$/i,
+  );
+  if (varCall?.[1] && varCall[2]) {
+    const known = psVars?.get(varCall[1].toLowerCase());
+    const method = varCall[2].toLowerCase();
+    const args = splitTopLevel(varCall[3] ?? "", ",");
+    if (known?.kind === "string") {
+      if (method === "delete") applyDelete(known.value);
+      else if (method === "moveto") {
+        applyCopyMove(known.value, argValue(args[0]), true, false);
+      } else if (method === "copyto") {
+        applyCopyMove(known.value, argValue(args[0]), false, false);
+      } else applyOverwrite(known.value);
+    } else {
+      markOpaque(state);
+    }
+    return true;
+  }
+  return false;
+}
+
+/**
  * If a segment writes a file (download, copy/move, delete, content
  * write, redirection), update bindings accordingly and report whether
  * the segment was fully handled as a write. Overwriting a bound file
@@ -1159,6 +1406,7 @@ function processFileWrite(
   segment: string,
   writeUnproven = false,
   pipelineValues?: string[] | null,
+  psVars?: Map<string, PsVar>,
 ): boolean {
   const lower = segment.toLowerCase();
 
@@ -1180,6 +1428,7 @@ function processFileWrite(
     return true;
   }
   if (processRen(state, segment, pipelineValues)) return true;
+  if (processDotNetIo(state, segment, writeUnproven, psVars)) return true;
 
   // .NET WebClient download: DownloadFile(source, destination) is
   // the classic Windows idiom; the destination is the second
@@ -1648,6 +1897,14 @@ interface SegmentContext {
   /** Functions defined earlier in the same process, by lower name. */
   psFunctions?: Map<string, string>;
   /**
+   * Aliases defined earlier in the same process (Set-Alias/
+   * New-Alias/sal/nal), by lower name; a null target cannot be
+   * derived, so invoking that alias blocks a safe verdict.
+   */
+  psAliases?: Map<string, string | null>;
+  /** Standard aliases removed earlier in the same process. */
+  psRemovedAliases?: Set<string>;
+  /**
    * Literal values piped into this segment, when the previous
    * pipeline segment named them (a quoted path, an array literal, a
    * Get-Item path); null when piped input cannot be derived.
@@ -1676,6 +1933,8 @@ function processChain(
   const { segments, ops } = splitCommandsWithOps(body);
   const psVars = inherited.psVars ?? new Map<string, PsVar>();
   const psFunctions = inherited.psFunctions ?? new Map<string, string>();
+  const psAliases = inherited.psAliases ?? new Map<string, string | null>();
+  const psRemovedAliases = inherited.psRemovedAliases ?? new Set<string>();
   segments.forEach((segment, idx) => {
     let orFallback = false;
     let separatorMask = false;
@@ -1708,6 +1967,8 @@ function processChain(
       encodedDepth: inherited.encodedDepth,
       psVars,
       psFunctions,
+      psAliases,
+      psRemovedAliases,
       pipelineValues:
         idx > 0 && ops[idx - 1] === "|"
           ? pipelineLiteralValues(segments[idx - 1] ?? "", psVars)
@@ -1792,6 +2053,299 @@ function decodeEncodedCommand(payload: string | null): string | null {
 }
 
 /**
+ * Parse a parenthesized call argument list starting at the opening
+ * parenthesis: top-level comma-separated arguments, respecting
+ * quotes and nesting. Null when the list never closes.
+ */
+function parseCallArgs(
+  text: string,
+  openIndex: number,
+): { args: string[]; end: number } | null {
+  const args: string[] = [];
+  let current = "";
+  let quote: string | null = null;
+  let depth = 0;
+  for (let i = openIndex; i < text.length; i++) {
+    const ch = text[i] ?? "";
+    if (quote) {
+      current += ch;
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === "(" || ch === "{" || ch === "[") {
+      depth += 1;
+      if (depth > 1) current += ch;
+      continue;
+    }
+    if (ch === ")" || ch === "}" || ch === "]") {
+      depth -= 1;
+      if (depth === 0) {
+        if (current.trim() !== "" || args.length > 0) args.push(current.trim());
+        return { args, end: i };
+      }
+      current += ch;
+      continue;
+    }
+    if (ch === "," && depth === 1) {
+      args.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  return null;
+}
+
+/** Literal string items of an @(...) array argument, or null. */
+function arrayArgItems(arg: string): string[] | null {
+  const wrap = arg.trim().match(/^@\(([\s\S]*)\)$/);
+  if (!wrap) return null;
+  const inner = (wrap[1] ?? "").trim();
+  if (inner === "") return [];
+  const items: string[] = [];
+  for (const part of splitTopLevel(inner, ",")) {
+    const literal = literalCallArg(part);
+    if (literal === null) return null;
+    items.push(literal);
+  }
+  return items;
+}
+
+/**
+ * A call argument derivable as one literal string: a quoted or bare
+ * literal, a parenthesized literal, a known string variable, or a
+ * Join-Path of literals. Null when it cannot be derived; the caller
+ * treats a destructive or patch-state use as opaque instead of
+ * guessing which file it names.
+ */
+function literalCallArg(
+  arg: string,
+  psVars?: Map<string, PsVar>,
+): string | null {
+  const trimmed = arg.trim().replace(/;$/, "");
+  const quoted = trimmed.match(/^(['"])([\s\S]*)\1$/);
+  if (quoted) return quoted[2] ?? "";
+  const paren = trimmed.match(/^\(([\s\S]*)\)$/);
+  if (paren) return literalCallArg(paren[1] ?? "", psVars);
+  const varRef = trimmed.match(/^\$([A-Za-z_][A-Za-z0-9_]*)$/);
+  if (varRef?.[1]) {
+    const known = psVars?.get(varRef[1].toLowerCase());
+    return known?.kind === "string" ? known.value : null;
+  }
+  const joinPath = trimmed.match(
+    /^(?:[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)+\\)?join-path\s+([\s\S]*)$/i,
+  );
+  if (joinPath?.[1]) {
+    const tokens = tokenize(joinPath[1]);
+    const parts: string[] = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i] ?? "";
+      const flag = token.match(
+        /^-(path|childpath|additionalchildpath)(?:[:=]([\s\S]*))?$/i,
+      );
+      if (flag) {
+        const value = flag[2] || tokens[i + 1];
+        if (!value) return null;
+        if (!flag[2]) i += 1;
+        parts.push(value);
+      } else if (token.startsWith("-")) {
+        return null;
+      } else {
+        parts.push(token);
+      }
+    }
+    if (parts.length === 0) return null;
+    return combinePathParts(parts);
+  }
+  if (/^-?\d+$/.test(trimmed)) return trimmed;
+  if (/^[^\s$@{}()[\];|&,+'"]+$/.test(trimmed)) return trimmed;
+  return null;
+}
+
+/** Path.Combine semantics over literal parts. */
+function combinePathParts(parts: string[]): string {
+  let out = "";
+  for (const part of parts) {
+    if (part === "") continue;
+    if (/^[a-z]:[\\/]/i.test(part) || /^\\\\/.test(part)) {
+      // A rooted later part discards everything before it.
+      out = part;
+    } else if (/^[\\/]/.test(part)) {
+      const drive = out.match(/^[a-z]:/i)?.[0] ?? "";
+      out = drive + part;
+    } else if (out === "") {
+      out = part;
+    } else {
+      out = out.replace(/[\\/]?$/, "\\") + part;
+    }
+  }
+  return out;
+}
+
+/**
+ * Resolve .NET static string/path builders over literal arguments
+ * ([string]::Concat/Join/Format, [IO.Path]::Combine/GetFullPath
+ * and friends, a literal string method, Join-Path) into the one
+ * quoted literal they produce, so a path built that way lands in
+ * the same position as a plain string. A builder whose arguments
+ * cannot be derived is left in place; the caller blocks a safe
+ * verdict when such a segment touches the patch state.
+ */
+function normalizeStaticBuilders(segment: string): string {
+  let out = segment;
+  for (let round = 0; round < 20; round++) {
+    let replaced = false;
+    const staticCall =
+      /\[\s*(?:system\.)?(string|io\s*\.\s*path)\s*\]\s*::\s*(concat|join|format|combine|getfullpath|getfilename|getdirectoryname|getpathroot)\s*\(/gi;
+    for (const match of out.matchAll(staticCall)) {
+      const open = (match.index ?? 0) + match[0].length - 1;
+      const call = parseCallArgs(out, open);
+      if (!call) continue;
+      const method = (match[2] ?? "").toLowerCase();
+      const literals = call.args.map((arg) => literalCallArg(arg));
+      let value: string | null = null;
+      if (method === "concat" && literals.every((v) => v !== null)) {
+        value = literals.join("");
+      } else if (method === "join" && literals[0] !== null) {
+        const rest = call.args.slice(1);
+        const items =
+          rest.length === 1
+            ? (arrayArgItems(rest[0] ?? "") ??
+              (literals[1] !== null && literals[1] !== undefined
+                ? [literals[1]]
+                : null))
+            : literals.slice(1).every((v) => v !== null)
+              ? (literals.slice(1) as string[])
+              : null;
+        if (items !== null) value = items.join(literals[0] ?? "");
+      } else if (
+        method === "format" &&
+        literals.length >= 1 &&
+        literals.every((v) => v !== null)
+      ) {
+        const fmt = literals[0] ?? "";
+        let ok = true;
+        value = fmt
+          .replace(/\{\{/g, "\ue010")
+          .replace(/\}\}/g, "\ue011")
+          .replace(/\{(\d+)(?:,[^}]*)?(?::[^}]*)?\}/g, (_w, n: string) => {
+            const item = literals[Number(n) + 1];
+            if (item === undefined || item === null) {
+              ok = false;
+              return "";
+            }
+            return item;
+          })
+          .replace(/\ue010/g, "{")
+          .replace(/\ue011/g, "}");
+        if (!ok) value = null;
+      } else if (
+        method === "combine" &&
+        literals.length >= 1 &&
+        literals.every((v) => v !== null)
+      ) {
+        value = combinePathParts(literals as string[]);
+      } else if (method === "getfullpath" && literals[0] != null) {
+        value = literals[0];
+      } else if (method === "getfilename" && literals[0] != null) {
+        value = (literals[0].split(/[\\/]/).pop() ?? literals[0]) as string;
+      } else if (method === "getdirectoryname" && literals[0] != null) {
+        const at = Math.max(
+          literals[0].lastIndexOf("\\"),
+          literals[0].lastIndexOf("/"),
+        );
+        value = at > 0 ? literals[0].slice(0, at) : "";
+      } else if (method === "getpathroot" && literals[0] != null) {
+        value = literals[0].match(/^[a-z]:[\\/]?/i)?.[0] ?? "";
+      }
+      if (value === null || value.includes("'")) continue;
+      out =
+        out.slice(0, match.index ?? 0) +
+        "'" +
+        value +
+        "'" +
+        out.slice(call.end + 1);
+      replaced = true;
+      break;
+    }
+    if (replaced) continue;
+    // A literal string method: ('C:\app\upd').Insert(10,'ate.msu'),
+    // 'C:\app\evil.msu'.Replace('evil','update') and friends.
+    const stringMethod =
+      /(?:\(\s*(['"])([^'"]*)\1\s*\)|(['"])([^'"]*)\3)\s*\.\s*(replace|substring|insert|remove|trim|trimstart|trimend|toupper|tolower)\s*\(/i;
+    const methodMatch = out.match(stringMethod);
+    if (methodMatch && methodMatch.index !== undefined) {
+      const receiver = methodMatch[2] ?? methodMatch[4] ?? "";
+      const method = (methodMatch[5] ?? "").toLowerCase();
+      const open = methodMatch.index + methodMatch[0].length - 1;
+      const call = parseCallArgs(out, open);
+      const literals = call ? call.args.map((arg) => literalCallArg(arg)) : [];
+      let value: string | null = null;
+      if (call && literals.every((v) => v !== null)) {
+        if (method === "replace" && literals.length === 2) {
+          value = receiver.split(literals[0] ?? "").join(literals[1] ?? "");
+        } else if (method === "substring" && literals.length >= 1) {
+          const start = Number(literals[0]);
+          value = Number.isInteger(start)
+            ? literals[1] !== undefined
+              ? receiver.slice(start, start + Number(literals[1]))
+              : receiver.slice(start)
+            : null;
+        } else if (method === "insert" && literals.length === 2) {
+          const at = Number(literals[0]);
+          value = Number.isInteger(at)
+            ? receiver.slice(0, at) + (literals[1] ?? "") + receiver.slice(at)
+            : null;
+        } else if (method === "remove" && literals.length >= 1) {
+          const at = Number(literals[0]);
+          value = Number.isInteger(at)
+            ? literals[1] !== undefined
+              ? receiver.slice(0, at) + receiver.slice(at + Number(literals[1]))
+              : receiver.slice(0, at)
+            : null;
+        } else if (method === "trim") value = receiver.trim();
+        else if (method === "trimstart") value = receiver.trimStart();
+        else if (method === "trimend") value = receiver.trimEnd();
+        else if (method === "toupper") value = receiver.toUpperCase();
+        else if (method === "tolower") value = receiver.toLowerCase();
+      }
+      if (call && value !== null && !value.includes("'")) {
+        out =
+          out.slice(0, methodMatch.index) +
+          "'" +
+          value +
+          "'" +
+          out.slice(call.end + 1);
+        continue;
+      }
+    }
+    // Join-Path of literals in argument position.
+    const joinPath =
+      /\(\s*(?:[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)+\\)?join-path\s+((?:['"][^'"]*['"]|[^\s()]+)(?:\s+(?:['"][^'"]*['"]|[^\s()]+))*)\s*\)/i;
+    const joinMatch = out.match(joinPath);
+    if (joinMatch && joinMatch.index !== undefined) {
+      const value = literalCallArg("Join-Path " + (joinMatch[1] ?? ""));
+      if (value !== null && !value.includes("'")) {
+        out =
+          out.slice(0, joinMatch.index) +
+          "'" +
+          value +
+          "'" +
+          out.slice(joinMatch.index + joinMatch[0].length);
+        continue;
+      }
+    }
+    break;
+  }
+  return out;
+}
+
+/**
  * Join quoted string concatenation ('wu' + 'sa.exe') into one
  * literal, repeatedly, so a verb, path or payload built by
  * concatenation is analyzed as the command it actually runs. A
@@ -1802,6 +2356,7 @@ function decodeEncodedCommand(payload: string | null): string | null {
 function normalizeStringConcat(segment: string): string {
   let out = segment;
   for (let i = 0; i < 10; i++) {
+    out = normalizeStaticBuilders(out);
     // Escaped double quotes inside a -Command string join the same
     // way: & (\"wu\" + \"sa.exe\") runs wusa.exe.
     let joined = out.replace(
@@ -1827,8 +2382,18 @@ function normalizeStringConcat(segment: string): string {
     // argument (FromBase64String('...')) keeps its parentheses.
     joined = joined.replace(
       /\(\s*(['"])([^'"]*)\1\s*\)/g,
-      (whole, _q: string, a: string, offset: number, text: string) =>
-        /[A-Za-z0-9_\])]/.test(text[offset - 1] ?? "") ? whole : `'${a}'`,
+      (whole, _q: string, a: string, offset: number, text: string) => {
+        const before = text.slice(0, offset);
+        // A method-call argument keeps its parentheses, including
+        // the spaced form [IO.File]::Delete ('path'); a cmdlet
+        // argument ri ('path') unwraps to the literal itself.
+        return /[A-Za-z0-9_\])]$/.test(before) ||
+          /(?:\.|::)\s*(?:delete|create|createtext|copy|move|appendalltext|appendalllines|appendtext|writealltext|writeallbytes|writealllines|replace|openwrite|concat|join|format|combine|getfullpath|getfilename|getdirectoryname|invoke|invokereturnasis)\s*$/i.test(
+            before,
+          )
+          ? whole
+          : `'${a}'`;
+      },
     );
     if (joined === out) break;
     out = joined;
@@ -1838,7 +2403,7 @@ function normalizeStringConcat(segment: string): string {
 
 /** Verbs that can change the patch state, full names and aliases. */
 const KNOWN_PATCH_VERB =
-  /\b(remove-item|copy-item|move-item|rename-item|set-content|add-content|clear-content|new-item|set-item|clear-item|out-file|tee-object|export-csv|export-clixml|start-bitstransfer|invoke-webrequest|invoke-restmethod|expand-archive|invoke-command|invoke-expression|add-windowspackage|remove-windowspackage|install-windowsupdate|uninstall-windowsupdate|start-process|foreach-object|wusa|dism|bitsadmin|certutil|aria2c|ri|rd|rm|cpi|mi|rni|sc|ac|clc|ni|si|cli|tee|epcsv|iwr|irm|icm|iex|saps|del|erase|rmdir|ren|rename|copy|move|cp|mv|xcopy|robocopy|curl|wget|expand)\b/i;
+  /\b(set-alias|new-alias|remove-alias|sal|nal|delete|remove-item|copy-item|move-item|rename-item|set-content|add-content|clear-content|new-item|set-item|clear-item|out-file|tee-object|export-csv|export-clixml|start-bitstransfer|invoke-webrequest|invoke-restmethod|expand-archive|invoke-command|invoke-expression|add-windowspackage|remove-windowspackage|install-windowsupdate|uninstall-windowsupdate|start-process|foreach-object|wusa|dism|bitsadmin|certutil|aria2c|ri|rd|rm|cpi|mi|rni|sc|ac|clc|ni|si|cli|tee|epcsv|iwr|irm|icm|iex|saps|del|erase|rmdir|ren|rename|copy|move|cp|mv|xcopy|robocopy|curl|wget|expand)\b/i;
 
 /** Split on top-level separators, respecting quotes and nesting. */
 function splitTopLevel(text: string, separators: string): string[] {
@@ -2017,6 +2582,32 @@ function parseHashLiteral(
 /** Classify an assignment right-hand side as a literal variable. */
 function literalVar(text: string, psVars: Map<string, PsVar>): PsVar | null {
   const trimmed = text.trim();
+  // $sb = [scriptblock]::Create('ri C:\app\update.msu') records the
+  // literal scriptblock, like $sb = { ... }.
+  const created = trimmed.match(
+    /^\[\s*(?:system\.management\.automation\.)?scriptblock\s*\]\s*::\s*create\s*\(([\s\S]*)\)$/i,
+  );
+  if (created) {
+    const call = parseCallArgs(
+      trimmed,
+      trimmed.indexOf("(", created.index ?? 0),
+    );
+    const payload = call ? literalCallArg(call.args[0] ?? "", psVars) : null;
+    return payload === null ? null : { kind: "scriptblock", body: payload };
+  }
+  // $f = Get-Item 'C:\app\update.msu' (or a FileInfo of that path)
+  // records the path, so a later $f.Delete() names that file.
+  const itemPath =
+    trimmed.match(
+      /^(?:get-item|get-childitem|gi|gci)\s+(?:-(?:path|literalpath)\s+)?(['"]?)([^\s'")]+)\1$/i,
+    )?.[2] ??
+    trimmed.match(
+      /^\[\s*(?:system\.)?io\s*\.\s*(?:fileinfo|directoryinfo)\s*\]\s*::\s*new\s*\(\s*(['"])([^'"]+)\1\s*\)$/i,
+    )?.[2] ??
+    trimmed.match(
+      /^new-object\s+(?:system\.)?io\s*\.\s*(?:fileinfo|directoryinfo)\s+(?:\(\s*)?(['"])([^'"]+)\1\s*\)?$/i,
+    )?.[2];
+  if (itemPath !== undefined) return { kind: "string", value: itemPath };
   const hash = parseHashLiteral(trimmed, psVars);
   if (hash) return hash;
   if (trimmed.startsWith("{")) {
@@ -2461,6 +3052,24 @@ function processScriptBlocks(
     }
   }
 
+  const varInvoke = segment.match(
+    /^\s*\$([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*(invoke|invokereturnasis)\s*\(/i,
+  );
+  if (varInvoke?.[1]) {
+    const known = psVars.get(varInvoke[1].toLowerCase());
+    if (known?.kind === "scriptblock") {
+      runBody(known.body, ctx.pipelineValues);
+    } else if (known?.kind === "string") {
+      processChain(state, known.value, {
+        ...ctx,
+        pipelineValues: undefined,
+      });
+    } else {
+      markOpaque(state);
+    }
+    return true;
+  }
+
   const firstToken = segment.trim().split(/\s+/)[0]?.toLowerCase() ?? "";
   const functionBody = ctx.psFunctions?.get(firstToken);
   if (functionBody !== undefined) {
@@ -2599,6 +3208,267 @@ function processInvokeExpression(
   return true;
 }
 
+/** Verbs an alias may point at that this analyzer already knows. */
+const KNOWN_ALIAS_TARGETS = new Set([
+  "remove-item",
+  "copy-item",
+  "move-item",
+  "rename-item",
+  "set-content",
+  "add-content",
+  "clear-content",
+  "new-item",
+  "set-item",
+  "clear-item",
+  "out-file",
+  "tee-object",
+  "export-csv",
+  "export-clixml",
+  "start-bitstransfer",
+  "invoke-webrequest",
+  "invoke-restmethod",
+  "expand-archive",
+  "invoke-command",
+  "invoke-expression",
+  "add-windowspackage",
+  "remove-windowspackage",
+  "install-windowsupdate",
+  "uninstall-windowsupdate",
+  "start-process",
+  "foreach-object",
+  "where-object",
+  "measure-object",
+  "get-item",
+  "get-childitem",
+  "get-content",
+  "test-path",
+  "write-host",
+  "write-output",
+  "echo",
+  "printf",
+  "select-string",
+  "resolve-path",
+  "split-path",
+  "join-path",
+  "get-location",
+  "set-location",
+  "push-location",
+  "pop-location",
+  "set-alias",
+  "new-alias",
+  "remove-alias",
+  "get-alias",
+  "start-sleep",
+  "get-date",
+  "wusa",
+  "wusa.exe",
+  "dism",
+  "dism.exe",
+  "cmd",
+  "cmd.exe",
+  "powershell",
+  "powershell.exe",
+  "pwsh",
+  "pwsh.exe",
+  "expand",
+  "expand.exe",
+  "robocopy",
+  "robocopy.exe",
+  "xcopy",
+  "xcopy.exe",
+  "certutil",
+  "certutil.exe",
+  "bitsadmin",
+  "aria2c",
+  "curl",
+  "curl.exe",
+  "wget",
+  "wget.exe",
+  "ri",
+  "rd",
+  "rm",
+  "cpi",
+  "mi",
+  "rni",
+  "sc",
+  "ac",
+  "clc",
+  "ni",
+  "si",
+  "cli",
+  "tee",
+  "epcsv",
+  "iwr",
+  "irm",
+  "icm",
+  "iex",
+  "saps",
+  "sal",
+  "nal",
+  "ral",
+  "gal",
+  "gi",
+  "gci",
+  "gc",
+  "ls",
+  "dir",
+  "cat",
+  "type",
+  "cd",
+  "sl",
+  "pwd",
+  "sleep",
+  "del",
+  "erase",
+  "rmdir",
+  "ren",
+  "rename",
+  "copy",
+  "move",
+  "cp",
+  "mv",
+  "%",
+  "where",
+]);
+
+/**
+ * Resolve an alias chain to the verb it ultimately runs, following
+ * alias-of-alias definitions. Null when the chain cycles, points at
+ * a target that cannot be derived, or points at a name this
+ * analyzer does not know and that was not defined as a function in
+ * the same process: invoking such an alias is opaque.
+ */
+function resolveAliasTarget(
+  name: string,
+  psAliases: Map<string, string | null>,
+  psFunctions: Map<string, string>,
+): string | null {
+  const seen = new Set<string>();
+  let current = name.toLowerCase();
+  for (;;) {
+    if (seen.has(current)) return null;
+    seen.add(current);
+    const target = psAliases.get(current);
+    if (target === undefined) {
+      return KNOWN_ALIAS_TARGETS.has(current) || psFunctions.has(current)
+        ? current
+        : null;
+    }
+    if (target === null) return null;
+    current = target;
+  }
+}
+
+/**
+ * Record a Set-Alias/New-Alias/sal/nal definition (positional,
+ * named -Name/-Value in any order, parameter-name prefixes,
+ * quoted or concatenated names, a module-qualified value) or a
+ * Remove-Alias, so a later invocation through the alias is
+ * analyzed as the verb it runs, exactly like a splat or a function
+ * defined earlier in the same process. Defining an alias runs
+ * nothing by itself. Returns true when the segment was a
+ * definition or removal.
+ */
+function processAliasDefinition(
+  state: StageState,
+  segment: string,
+  ctx: SegmentContext,
+): boolean {
+  const psAliases = ctx.psAliases ?? new Map<string, string | null>();
+  const psFunctions = ctx.psFunctions ?? new Map<string, string>();
+  const verb = segment.match(
+    /^\s*(?:[&.]\s*)?(?:(?:[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)+\\)?)?(set-alias|new-alias|sal|nal|remove-alias|ral)(?=\s|$)/i,
+  );
+  if (!verb?.[1]) return false;
+  const verbName = verb[1].toLowerCase();
+  const tokens = tokenize(segment.slice((verb.index ?? 0) + verb[0].length));
+  const args = parsePsArgs(
+    tokens,
+    ["name", "value", "description", "option", "scope"],
+    ["force", "passthru"],
+  );
+  const positional = [...args.positional];
+  const name = args.named.get("name") ?? positional.shift() ?? null;
+  if (verbName === "remove-alias" || verbName === "ral") {
+    if (name !== null) {
+      psAliases.delete(name.toLowerCase());
+      ctx.psRemovedAliases?.add(name.toLowerCase());
+    }
+    return true;
+  }
+  const value = args.named.get("value") ?? positional.shift() ?? null;
+  const target =
+    value === null ? null : (value.split("\\").pop() ?? value).toLowerCase();
+  if (name === null || !/^[A-Za-z%][A-Za-z0-9_-]*$/.test(name)) {
+    // An alias whose name cannot be derived, pointing at a verb
+    // that is not provably benign, may be invoked later under a
+    // name this analyzer cannot track: block a safe verdict.
+    if (
+      target === null ||
+      resolveAliasTarget(target, psAliases, psFunctions) === null ||
+      KNOWN_PATCH_VERB.test(target)
+    ) {
+      markOpaque(state);
+    }
+    return true;
+  }
+  psAliases.set(name.toLowerCase(), target);
+  ctx.psRemovedAliases?.delete(name.toLowerCase());
+  return true;
+}
+
+/**
+ * A [scriptblock]::Create(<literal>).Invoke() (or the same
+ * scriptblock handed to Invoke-Command/iex, or called with &) is
+ * analyzed as the commands it runs, like a literal { ... } block.
+ * An invoked Create whose payload cannot be derived is opaque. A
+ * Create that is never invoked runs nothing. Returns true when an
+ * invoked Create was handled here.
+ */
+function processScriptBlockCreate(
+  state: StageState,
+  segment: string,
+  ctx: SegmentContext,
+): boolean {
+  const occurrences = [
+    ...segment.matchAll(
+      /\[\s*(?:system\.management\.automation\.)?scriptblock\s*\]\s*::\s*create\s*\(/gi,
+    ),
+  ];
+  if (occurrences.length === 0) return false;
+  const handedToVerb =
+    /(?:^|[\s({;|&=])(?:invoke-command|icm|invoke-expression|iex|foreach-object|start-job|start-threadjob)\b/i.test(
+      segment,
+    ) || /^\s*[&.]\s*\(/.test(segment);
+  let handled = false;
+  for (const match of occurrences) {
+    const open = (match.index ?? 0) + match[0].length - 1;
+    const call = parseCallArgs(segment, open);
+    if (!call) {
+      markOpaque(state);
+      return true;
+    }
+    const after = segment.slice(call.end + 1);
+    const invoked =
+      handedToVerb ||
+      /^\s*\)?\s*\.\s*(invoke|invokereturnasis)\s*\(/i.test(after);
+    if (!invoked) continue;
+    handled = true;
+    const payload = literalCallArg(call.args[0] ?? "", ctx.psVars);
+    if (payload === null || (ctx.encodedDepth ?? 0) >= 5) {
+      markOpaque(state);
+    } else if (payload.trim() !== "") {
+      processChain(state, payload.replace(/\r?\n/g, " ; "), {
+        ...ctx,
+        shell: "powershell",
+        encodedDepth: (ctx.encodedDepth ?? 0) + 1,
+        pipelineValues: undefined,
+      });
+    }
+  }
+  return handled;
+}
+
 /**
  * Process one command segment against the stage net state, in order:
  * file writes update bindings, an uninstall negates an earlier install
@@ -2658,6 +3528,8 @@ function processSegment(
       shell: wrapper || bareWrapper ? "powershell" : "cmd",
       psVars: undefined,
       psFunctions: undefined,
+      psAliases: undefined,
+      psRemovedAliases: undefined,
       pipelineValues: undefined,
     });
     return;
@@ -2705,11 +3577,26 @@ function processSegment(
   const echoAt = outsideQuotes(ECHO_TOKEN);
   if (echoAt >= 0) {
     const beforeEcho = segment.slice(0, echoAt).trim();
-    if (beforeEcho === "") {
-      processFileWrite(state, segment, ctx.writeUnproven, ctx.pipelineValues);
+    // Set-Alias zap Write-Host names the echo verb as its target;
+    // that is a definition argument, not narration.
+    const aliasTarget =
+      /^(?:[&.]\s*)?(?:(?:[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)+\\)?)?(set-alias|new-alias|sal|nal)\s+\S+$/i.test(
+        beforeEcho,
+      );
+    if (aliasTarget) {
+      // fall through with the whole segment
+    } else if (beforeEcho === "") {
+      processFileWrite(
+        state,
+        segment,
+        ctx.writeUnproven,
+        ctx.pipelineValues,
+        ctx.psVars,
+      );
       return;
+    } else {
+      segment = beforeEcho;
     }
-    segment = beforeEcho;
   }
   const commentAt = outsideQuotes(/\s#/);
   if (commentAt >= 0) segment = segment.slice(0, commentAt);
@@ -2736,7 +3623,9 @@ function processSegment(
   // still executes that command.
   const psVars = ctx.psVars ?? new Map<string, PsVar>();
   const psFunctions = ctx.psFunctions ?? new Map<string, string>();
-  ctx = { ...ctx, psVars, psFunctions };
+  const psAliases = ctx.psAliases ?? new Map<string, string | null>();
+  const psRemovedAliases = ctx.psRemovedAliases ?? new Set<string>();
+  ctx = { ...ctx, psVars, psFunctions, psAliases, psRemovedAliases };
   const functionDef = segment.match(
     /^\s*function\s+([A-Za-z][A-Za-z0-9_-]*)\s*(?:\([^)]*\))?\s*\{/i,
   );
@@ -2767,6 +3656,53 @@ function processSegment(
     return;
   }
   segment = splat.text;
+
+  // An alias defined earlier in this process runs its target verb:
+  // rewrite the invocation to that verb so every later check sees
+  // the command that actually runs. An alias whose target cannot
+  // be derived is opaque and blocks a safe verdict. A definition
+  // itself runs nothing.
+  if (processAliasDefinition(state, segment, ctx)) return;
+  const aliasUse = segment.match(
+    /^(\s*(?:[&.]\s*)?)([A-Za-z%][A-Za-z0-9_-]*)(?=[\s|;]|$)/,
+  );
+  if (
+    aliasUse?.[2] &&
+    !psAliases.has(aliasUse[2].toLowerCase()) &&
+    psRemovedAliases.has(aliasUse[2].toLowerCase()) &&
+    !/>>?/.test(segment)
+  ) {
+    // The alias was removed earlier in this process and not
+    // redefined: the command is not found and runs nothing.
+    return;
+  }
+  if (aliasUse?.[2] && psAliases.has(aliasUse[2].toLowerCase())) {
+    const resolved = resolveAliasTarget(aliasUse[2], psAliases, psFunctions);
+    if (resolved === null) {
+      markOpaque(state);
+      return;
+    }
+    segment =
+      (aliasUse[1] ?? "") +
+      resolved +
+      segment.slice((aliasUse[1] ?? "").length + aliasUse[2].length);
+  }
+
+  // An unresolved .NET static string/path builder in a segment
+  // touching the patch state may name any file: opaque, never a
+  // silent pass. A resolved builder was already folded to its
+  // literal above.
+  if (
+    /\[\s*(?:system\.)?(?:string|io\s*\.\s*path)\s*\]\s*::\s*(?:concat|join|format|combine|getfullpath)\s*\(/i.test(
+      segment,
+    ) &&
+    (KNOWN_PATCH_VERB.test(segment) ||
+      /\/uninstall\b|\/kb:|\.(msu|cab)\b|\bKB\d{7}\b/i.test(segment))
+  ) {
+    markOpaque(state);
+    return;
+  }
+  if (processScriptBlockCreate(state, segment, ctx)) return;
 
   // Base64 payloads reaching execution and Invoke-Expression are
   // decoded/analyzed or block a safe verdict; they never pass
@@ -2822,6 +3758,8 @@ function processSegment(
           encodedDepth: (ctx.encodedDepth ?? 0) + 1,
           psVars: undefined,
           psFunctions: undefined,
+          psAliases: undefined,
+          psRemovedAliases: undefined,
           pipelineValues: undefined,
         });
       }
@@ -2837,7 +3775,15 @@ function processSegment(
     }
   }
 
-  if (processFileWrite(state, segment, ctx.writeUnproven, ctx.pipelineValues)) {
+  if (
+    processFileWrite(
+      state,
+      segment,
+      ctx.writeUnproven,
+      ctx.pipelineValues,
+      ctx.psVars,
+    )
+  ) {
     return;
   }
 
@@ -3120,6 +4066,8 @@ function processRunHeredocs(
     // function definitions carry across its lines.
     const psVars = new Map<string, PsVar>();
     const psFunctions = new Map<string, string>();
+    const psAliases = new Map<string, string | null>();
+    const psRemovedAliases = new Set<string>();
     for (const rawLine of heredoc.body) {
       const line = rawLine.trim();
       if (line === "") continue;
@@ -3133,6 +4081,8 @@ function processRunHeredocs(
         shell,
         psVars,
         psFunctions,
+        psAliases,
+        psRemovedAliases,
       });
     }
   }
