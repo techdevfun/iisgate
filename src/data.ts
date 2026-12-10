@@ -31,6 +31,8 @@ export interface Finding {
   source: string;
   reason: string;
   action: string;
+  /** Evidence collection time, surfaced so stale evidence is visible. */
+  collectedAt?: string;
 }
 
 /** .NET Framework 4.x Release DWORD thresholds (Microsoft documented). */
@@ -133,6 +135,15 @@ export const SERVER_KB_TABLE: KbRow[] = [
     kb: "KB5137282",
   },
 ];
+
+/**
+ * Every KB id in the verified Server table above. A Dockerfile install
+ * only counts as positive evidence for this CVE when the KB it installs
+ * is in this set; any other KB number proves nothing about this CVE.
+ */
+export const KNOWN_CVE_KBS: ReadonlySet<string> = new Set(
+  SERVER_KB_TABLE.map((r) => r.kb),
+);
 
 export function kbForOsFramework(
   osCaption: string,

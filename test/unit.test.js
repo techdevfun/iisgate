@@ -306,3 +306,166 @@ test("one patched branch does not hide an unpatched branch", () => {
   );
   assert.equal(f.verdict, "AT-RISK");
 });
+
+test("dockerfile installing a wrong KB number does not count", () => {
+  const df =
+    "FROM mcr.microsoft.com/windows/servercore/iis:windowsservercore-ltsc2022\nRUN wusa.exe C:\\KB1234567.msu /quiet /norestart\n";
+  assert.deepEqual(dockerfileKbInstalls(df), []);
+  const j = judgeImage(
+    "mcr.microsoft.com/windows/servercore/iis:windowsservercore-ltsc2022",
+    ["KB1234567"],
+  );
+  assert.equal(j.verdict, "AT-RISK");
+  assert.match(j.reason, /not a known CVE-2026-142748 KB/);
+  assert.match(j.action, /Security Update Guide/);
+});
+
+test("dockerfile echo of an install command does not count", () => {
+  for (const run of [
+    "RUN echo wusa KB5137287 would fix this",
+    "RUN echo wusa.exe C:\\KB5137287.msu /quiet",
+    'RUN powershell -Command "echo wusa KB5137287"',
+  ]) {
+    const df = `FROM example/base:1\n${run}\n`;
+    assert.deepEqual(dockerfileKbInstalls(df), [], run);
+  }
+});
+
+test("dockerfile KB mention after && echo does not count", () => {
+  const df =
+    "FROM example/base:1\nRUN msiexec /i app.msi /quiet && echo KB5137287\n";
+  assert.deepEqual(dockerfileKbInstalls(df), []);
+  const df2 =
+    "FROM example/base:1\nRUN wusa.exe C:\\other.msu /quiet && echo KB5137287 installed\n";
+  assert.deepEqual(dockerfileKbInstalls(df2), []);
+});
+
+test("dockerfile uninstalling the KB does not count", () => {
+  for (const run of [
+    "RUN wusa.exe /uninstall C:\\KB5137287.msu /quiet",
+    "RUN wusa.exe C:\\KB5137287.msu /uninstall /quiet",
+    "RUN dism /online /remove-package /packagepath:C:\\KB5137287.cab",
+  ]) {
+    const df = `FROM example/base:1\n${run}\n`;
+    assert.deepEqual(dockerfileKbInstalls(df), [], run);
+  }
+});
+
+test("dockerfile real install followed by echo still counts", () => {
+  const df =
+    "FROM example/base:1\nRUN wusa.exe C:\\KB5137287.msu /quiet /norestart && echo done\n";
+  assert.deepEqual(dockerfileKbInstalls(df), ["KB5137287"]);
+});
+
+test("multi-stage KB install in build stage does not patch final stage", () => {
+  const df = [
+    "FROM mcr.microsoft.com/windows/servercore/iis:windowsservercore-ltsc2022 AS build",
+    "RUN wusa.exe C:\\KB5137287.msu /quiet /norestart",
+    "FROM mcr.microsoft.com/windows/servercore/iis:windowsservercore-ltsc2022",
+    "COPY --from=build C:\\app C:\\app",
+    "",
+  ].join("\n");
+  assert.deepEqual(dockerfileKbInstalls(df), []);
+});
+
+test("multi-stage KB install in final stage counts", () => {
+  const df = [
+    "FROM mcr.microsoft.com/dotnet/sdk:8.0 AS build",
+    "FROM mcr.microsoft.com/windows/servercore/iis:windowsservercore-ltsc2022",
+    "RUN wusa.exe C:\\KB5137287.msu /quiet /norestart",
+    "",
+  ].join("\n");
+  assert.deepEqual(dockerfileKbInstalls(df), ["KB5137287"]);
+});
+
+test("final stage FROM a patched stage alias inherits the install", () => {
+  const df = [
+    "FROM mcr.microsoft.com/windows/servercore/iis:windowsservercore-ltsc2022 AS patched",
+    "RUN wusa.exe C:\\KB5137287.msu /quiet /norestart",
+    "FROM patched",
+    "",
+  ].join("\n");
+  assert.deepEqual(dockerfileKbInstalls(df), ["KB5137287"]);
+});
+
+test("correct KB contradicted by low System.Web build is AT-RISK", () => {
+  const f = judgeEvidence(
+    {
+      ...baseEvidence,
+      dotNet35Installed: false,
+      installedKBs: ["KB5137287"],
+      systemWebFileBuild: "4.8.1000.0",
+    },
+    "evidence.json",
+  );
+  assert.equal(f.verdict, "AT-RISK");
+  assert.match(f.reason, /contradicts itself/);
+});
+
+test("correct KB contradicted by low 3.5 build is AT-RISK", () => {
+  const f = judgeEvidence(
+    {
+      ...baseEvidence,
+      installedKBs: ["KB5137287"],
+      systemWebFileBuild: "4.8.4813.0",
+      systemWeb35FileBuild: "2.0.50727.8000",
+    },
+    "evidence.json",
+  );
+  assert.equal(f.verdict, "AT-RISK");
+  assert.match(f.reason, /3\.5 System\.Web build/);
+});
+
+test("3.5 low build with v2.0 pool is not skipped when flag is false", () => {
+  const f = judgeEvidence(
+    {
+      ...baseEvidence,
+      dotNet35Installed: false,
+      installedKBs: ["KB5137287"],
+      systemWebFileBuild: "4.8.4813.0",
+      systemWeb35FileBuild: "2.0.50727.8000",
+      appPools: [
+        { name: "DefaultAppPool", managedRuntimeVersion: "v4.0" },
+        { name: "LegacyPool", managedRuntimeVersion: "v2.0" },
+      ],
+    },
+    "evidence.json",
+  );
+  assert.equal(f.verdict, "AT-RISK");
+});
+
+test("pendingReboot as a string is not PATCHED", () => {
+  const f = judgeEvidence(
+    { ...baseEvidence, installedKBs: ["KB5137287"], pendingReboot: "true" },
+    "evidence.json",
+  );
+  assert.equal(f.verdict, "AT-RISK");
+  assert.match(f.reason, /pendingReboot is "true", not a boolean/);
+});
+
+test("collectedAt is surfaced in the finding", () => {
+  const f = judgeEvidence(
+    {
+      ...baseEvidence,
+      installedKBs: ["KB5137287"],
+      collectedAt: "2020-01-01T00:00:00.000Z",
+    },
+    "evidence.json",
+  );
+  assert.equal(f.collectedAt, "2020-01-01T00:00:00.000Z");
+  assert.match(f.reason, /collectedAt: 2020-01-01/);
+});
+
+test("EXAMPLE-HOST evidence is UNKNOWN, never PATCHED", () => {
+  const f = judgeEvidence(
+    {
+      ...baseEvidence,
+      hostname: "EXAMPLE-HOST",
+      installedKBs: ["KB5137287"],
+      systemWebFileBuild: "4.8.4813.0",
+      systemWeb35FileBuild: "2.0.50727.9192",
+    },
+    "example-evidence.json",
+  );
+  assert.equal(f.verdict, "UNKNOWN");
+});

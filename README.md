@@ -53,7 +53,7 @@ node dist/cli.js collect-script
 # CVE facts, verdict definitions, KB table, hunt checklist
 node dist/cli.js explain
 
-# Scaffold a config and an example evidence file
+# Scaffold a config and an example evidence template (.example)
 node dist/cli.js init path/to/folder
 ```
 
@@ -76,9 +76,14 @@ NO-FIX or AT-RISK is present, `2` when the worst verdict is UNKNOWN
 PATCHED requires one of: the fixed KB installed for that exact OS and
 framework combination, a System.Web file build at or above the fixed
 build for the branch, a fixed container base-image tag, or a Dockerfile
-`RUN` line that actually installs the KB. A comment mentioning a KB
-never counts. A pending reboot after the KB is AT-RISK, because the fix
-is not live yet.
+`RUN` line in the final stage that actually installs a known
+CVE-2026-142748 KB from the table below. A comment or echo mentioning a
+KB, an uninstall, a wrong KB number, and a KB installed only in an
+earlier build stage never count. A pending reboot after the KB is
+AT-RISK, because the fix is not live yet. Evidence that contradicts
+itself (for example the right KB listed next to a System.Web build
+below the fixed build, or a non-boolean `pendingReboot`) is AT-RISK,
+never PATCHED, and every evidence finding surfaces its `collectedAt`.
 
 Reachability note: exploitation requires a reachable `.aspx` compiled as
 VB.NET, including pages with no language declared, because VB is the
@@ -93,7 +98,8 @@ safety, so they are AT-RISK, not safe.
 - `applicationHost.config`: app-pool runtime versions and bindings. A
   `*:80`/`*:443` binding is reported as a hint, not proof of internet
   exposure.
-- Dockerfiles: base-image tags and KB installs. Tags of
+- Dockerfiles: the final stage base-image tag and its KB installs
+  (a multi-stage build is judged on the stage that ships). Tags of
   `mcr.microsoft.com/dotnet/framework/aspnet` dated 20261208 or later are
   fixed only for 4.8 (ltsc2016/ltsc2019) and 4.8.1 (ltsc2022/ltsc2025).
   3.5, 4.6.2, 4.7.x and 4.8-on-ltsc2022 have no fixed tag.
@@ -196,8 +202,10 @@ pre-deploy and evidence gate, not a fleet scanner replacement.
   visible from artifacts and are never counted as a fix.
 - `web.config` targetFramework is what an app targets, not proof of the
   framework installed on its host.
-- Evidence files are only as trustworthy as their collection; check the
-  `collectedAt` field before trusting a verdict.
+- Evidence files are only as trustworthy as their collection; every
+  evidence finding surfaces `collectedAt` so stale evidence is visible.
+  The `init` example is written as `example-evidence.json.example`, a
+  template that scan ignores; an `EXAMPLE-HOST` file is never PATCHED.
 - The built-in KB table covers Windows Server rows verified on
   2026-12-10; take client KBs from the Microsoft Security Update Guide:
   https://msrc.microsoft.com/update-guide

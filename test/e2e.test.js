@@ -171,16 +171,80 @@ test("collect-script prints read-only PowerShell, json parses", () => {
   assert.match(JSON.parse(json.stdout).script, /ConvertTo-Json/);
 });
 
-test("init scaffolds config and example evidence, idempotent", () => {
+test("init scaffolds config and an example template, never evidence", () => {
   const dir = mkdtempSync(join(tmpdir(), "iisgate-init-"));
   const first = run(["init", dir, "--json"]);
   assert.equal(first.code, 0);
   assert.ok(existsSync(join(dir, "iisgate.config.json")));
-  assert.ok(existsSync(join(dir, "example-evidence.json")));
+  assert.ok(existsSync(join(dir, "example-evidence.json.example")));
+  assert.ok(!existsSync(join(dir, "example-evidence.json")));
   const second = run(["init", dir, "--json"]);
   assert.equal(JSON.parse(second.stdout).written.length, 0);
   const scan = run(["scan", dir, "--json"]);
-  assert.equal(JSON.parse(scan.stdout).overall, "PATCHED");
+  assert.equal(scan.code, 2);
+  assert.equal(JSON.parse(scan.stdout).overall, "UNKNOWN");
+});
+
+test("a renamed EXAMPLE-HOST template still never scans PATCHED", () => {
+  const dir = tempTree({
+    "example-evidence.json": JSON.stringify({
+      iisgateEvidence: 1,
+      hostname: "EXAMPLE-HOST",
+      osCaption: "Microsoft Windows Server 2022 Standard",
+      frameworkReleaseDword: 528040,
+      dotNet35Installed: true,
+      systemWebFileBuild: "4.8.4813.0",
+      systemWeb35FileBuild: "2.0.50727.9192",
+      installedKBs: ["KB5137287"],
+      pendingReboot: false,
+    }),
+  });
+  const r = run(["scan", dir, "--json"]);
+  assert.equal(r.code, 2);
+  assert.equal(JSON.parse(r.stdout).overall, "UNKNOWN");
+});
+
+test("dockerfile false-SAFE traps are AT-RISK exit 1", () => {
+  const base =
+    "FROM mcr.microsoft.com/windows/servercore/iis:windowsservercore-ltsc2022\n";
+  const cases = {
+    "wrong KB number": base + "RUN wusa.exe C:\\KB1234567.msu /quiet\n",
+    "echo install": base + "RUN echo wusa KB5137287 would fix this\n",
+    "uninstall KB": base + "RUN wusa.exe /uninstall C:\\KB5137287.msu\n",
+    "msiexec plus echo KB":
+      base + "RUN msiexec /i app.msi /quiet && echo KB5137287\n",
+    "build-stage-only KB": [
+      "FROM mcr.microsoft.com/windows/servercore/iis:windowsservercore-ltsc2022 AS build",
+      "RUN wusa.exe C:\\KB5137287.msu /quiet /norestart",
+      "FROM mcr.microsoft.com/windows/servercore/iis:windowsservercore-ltsc2022",
+      "",
+    ].join("\n"),
+  };
+  for (const [name, dockerfile] of Object.entries(cases)) {
+    const dir = tempTree({ Dockerfile: dockerfile });
+    const r = run(["scan", dir, "--json"]);
+    assert.equal(r.code, 1, name);
+    assert.equal(JSON.parse(r.stdout).overall, "AT-RISK", name);
+  }
+});
+
+test("scan output surfaces collectedAt from evidence", () => {
+  const dir = tempTree({
+    "evidence.json": JSON.stringify({
+      iisgateEvidence: 1,
+      hostname: "WEB01",
+      osCaption: "Microsoft Windows Server 2022 Standard",
+      collectedAt: "2026-12-10T01:00:00.000Z",
+      frameworkReleaseDword: 528040,
+      installedKBs: ["KB5137287"],
+      pendingReboot: false,
+    }),
+  });
+  const r = run(["scan", dir, "--json"]);
+  assert.equal(r.code, 0);
+  const finding = JSON.parse(r.stdout).findings[0];
+  assert.equal(finding.collectedAt, "2026-12-10T01:00:00.000Z");
+  assert.match(finding.reason, /collectedAt: 2026-12-10/);
 });
 
 test("human scan output names verdict and next action", () => {

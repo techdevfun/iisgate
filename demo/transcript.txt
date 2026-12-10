@@ -11,7 +11,7 @@ exit: 1
 $ node dist/cli.js check examples/patched-host
 iisgate scan: examples/patched-host
 [PATCHED] host WEB01 (evidence.json fields installedKBs/systemWebFileBuild)
-  why: KB5137287 installed covers 4.8 on Windows Server 2022; KB5137287 installed covers 3.5 on Windows Server 2022.
+  why: KB5137287 installed covers 4.8 on Windows Server 2022; KB5137287 installed covers 3.5 on Windows Server 2022. Evidence collectedAt: 2026-12-10T01:00:00.000Z.
   do:  Patch evidence is positive. Still run the hunt checklist: patching does not prove the host was never compromised.
 overall: PATCHED (exit 0, 1 artifact(s) seen)
 exit: 0

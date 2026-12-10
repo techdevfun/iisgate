@@ -22,7 +22,7 @@ Usage:
   iisgate check [path] [--json]    Same engine, CI gate exit codes
   iisgate explain [--json]         CVE facts, verdicts, KB table, checklist
   iisgate collect-script [--json]  Print the read-only PowerShell collector
-  iisgate init [path] [--json]     Scaffold config + example evidence
+  iisgate init [path] [--json]     Scaffold config + example template
   iisgate --help | --version
 
 Exit codes (scan/check): 0 = PATCHED or NOT-AFFECTED with positive
@@ -85,7 +85,7 @@ function explainData(): Record<string, unknown> {
       "AT-RISK":
         "Affected or unproven state that is not called safe: C#-only pages, pending reboot, ambiguous build, no-fixed-tag image.",
       PATCHED:
-        "Positive evidence only: fixed KB for the OS+framework combo, fixed file build, fixed container tag, or a Dockerfile RUN that installs the KB.",
+        "Positive evidence only: fixed KB for the OS+framework combo, fixed file build, fixed container tag, or a Dockerfile RUN in the final stage that installs a known KB for this CVE. Echoes, uninstalls, wrong KB numbers and KB installs in earlier build stages never count.",
       "NOT-AFFECTED":
         "Positive evidence of Core-only stack with no classic artifacts.",
       UNKNOWN: "Insufficient evidence. Absence of evidence is never PATCHED.",
@@ -176,7 +176,7 @@ const EXAMPLE_EVIDENCE = {
 
 function runInit(dir: string, json: boolean): number {
   const configPath = join(dir, "iisgate.config.json");
-  const evidencePath = join(dir, "example-evidence.json");
+  const evidencePath = join(dir, "example-evidence.json.example");
   const written: string[] = [];
   const skipped: string[] = [];
   if (existsSync(configPath)) skipped.push(configPath);
@@ -195,14 +195,14 @@ function runInit(dir: string, json: boolean): number {
     );
     written.push(evidencePath);
   }
+  const note =
+    "example-evidence.json.example is a template, not evidence: scan ignores .example files and an EXAMPLE-HOST file is never judged PATCHED. Run collect-script on each Windows host, save the real JSON, then iisgate scan <folder>.";
   if (json) {
-    console.log(JSON.stringify({ written, skipped }, null, 2));
+    console.log(JSON.stringify({ written, skipped, note }, null, 2));
   } else {
     for (const w of written) console.log(`wrote ${w}`);
     for (const s of skipped) console.log(`kept existing ${s}`);
-    console.log(
-      "Next: run collect-script on each Windows host, save the JSON, then iisgate scan <folder>.",
-    );
+    console.log(note);
   }
   return 0;
 }
