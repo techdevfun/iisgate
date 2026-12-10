@@ -508,3 +508,65 @@ test("ARG/ENV destination, WebClient, 7z and heredoc traps exit 1", () => {
     assert.equal(JSON.parse(r.stdout).overall, "PATCHED", name);
   }
 });
+
+test("ENV/ARG precedence, EncodedCommand and expand traps exit 1", () => {
+  const fixed =
+    "FROM mcr.microsoft.com/dotnet/framework/aspnet:4.8.1-windowsservercore-ltsc2022-20261208\n";
+  const sc =
+    "FROM mcr.microsoft.com/windows/servercore/iis:windowsservercore-ltsc2022\n";
+  const bound = "COPY KB5137287.msu C:\\app\\update.msu\n";
+  const install = "RUN wusa.exe C:\\app\\update.msu /quiet\n";
+  const enc = (s) => Buffer.from(s, "utf16le").toString("base64");
+  const uninstall = enc("wusa.exe /uninstall /kb:5137284 /quiet");
+  const cases = {
+    "ENV before ARG directory copy":
+      sc +
+      "ENV APP=C:\\app\nARG APP=C:\\other\n" +
+      bound +
+      "COPY evil/ $APP/\n" +
+      install,
+    "ENV before ARG workdir copy":
+      sc +
+      "ENV APP=C:\\app\nARG APP=C:\\other\n" +
+      bound +
+      "WORKDIR $APP\nCOPY evil/ .\n" +
+      install,
+    "ENV KB with decoy ARG uninstalls fixed tag":
+      fixed +
+      "ENV KB=5137284\nARG KB=1111111\n" +
+      "RUN wusa.exe /uninstall /kb:$KB /quiet\n",
+    "encoded uninstall of fixed tag":
+      fixed + `RUN powershell -EncodedCommand ${uninstall}\n`,
+    "enc abbreviation uninstall": fixed + `RUN powershell -enc ${uninstall}\n`,
+    "ec abbreviation uninstall":
+      fixed + `RUN powershell.exe -ec ${uninstall}\n`,
+    "undecodable encoded command":
+      fixed + "RUN powershell -EncodedCommand not-base64!!!\n",
+    "expand overwrite":
+      sc + bound + "RUN expand evil.cab C:\\app\\update.msu\n" + install,
+  };
+  for (const [name, dockerfile] of Object.entries(cases)) {
+    const dir = tempTree({ Dockerfile: dockerfile });
+    const r = run(["scan", dir, "--json"]);
+    assert.equal(r.code, 1, name);
+    assert.equal(JSON.parse(r.stdout).overall, "AT-RISK", name);
+  }
+  const controls = {
+    "ENV elsewhere with decoy ARG":
+      sc +
+      "ENV APP=C:\\other\nARG APP=C:\\app\n" +
+      bound +
+      "COPY evil/ $APP/\n" +
+      install,
+    "benign encoded command":
+      fixed + `RUN powershell -EncodedCommand ${enc("Write-Host hello")}\n`,
+    "expand elsewhere":
+      sc + bound + "RUN expand evil.cab C:\\other\\x.msu\n" + install,
+  };
+  for (const [name, dockerfile] of Object.entries(controls)) {
+    const dir = tempTree({ Dockerfile: dockerfile });
+    const r = run(["scan", dir, "--json"]);
+    assert.equal(r.code, 0, name);
+    assert.equal(JSON.parse(r.stdout).overall, "PATCHED", name);
+  }
+});

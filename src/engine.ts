@@ -114,6 +114,13 @@ export interface DockerfileStage {
    * safe verdict for the shipped stage is unproven.
    */
   heredocUnproven: boolean;
+  /**
+   * A PowerShell -EncodedCommand in this stage could not be decoded
+   * (missing or malformed base64 UTF-16LE payload), so a safe
+   * verdict for the shipped stage is unproven, exactly like an
+   * unanalyzable heredoc.
+   */
+  opaqueUnproven: boolean;
 }
 
 interface StageVar {
@@ -730,6 +737,54 @@ function processFileWrite(
     return true;
   }
 
+  // expand.exe decompresses a cabinet file onto its destination:
+  // `expand evil.cab C:\app\update.msu` overwrites that file, and
+  // extracting into a directory (destination with a trailing slash
+  // or no file extension, or -f:<pattern> selecting members)
+  // overwrites whatever sits under it. `expand -d` only lists the
+  // cabinet contents and writes nothing.
+  const expandVerb = segment.match(
+    /^\s*(?:[^\s"']*[\\/])?expand(\.exe)?(?:\s+([\s\S]*))?$/i,
+  );
+  const startProcessExpand =
+    !expandVerb && /^\s*start-process\b/i.test(segment)
+      ? tokenize(segment)
+          .flatMap((t) => t.split(/[\s,]+/))
+          .filter((t) => t !== "")
+      : null;
+  const expandAt = startProcessExpand
+    ? startProcessExpand.findIndex((t) =>
+        /^(?:[^\s"']*[\\/])?expand(\.exe)?$/i.test(t),
+      )
+    : -1;
+  if (expandVerb || expandAt >= 0) {
+    const args = expandVerb
+      ? tokenize(expandVerb[2] ?? "")
+      : (startProcessExpand ?? [])
+          .slice(expandAt + 1)
+          .filter((t) => !/^-(argumentlist|filepath)$/i.test(t));
+    if (args.some((t) => /^-[d?]$/.test(t))) return true;
+    const positional = args.filter((t) => !t.startsWith("-"));
+    const dest = positional[1];
+    if (dest === undefined) {
+      // No destination named: extraction lands in the workdir, or
+      // the command cannot be parsed; either way no binding under
+      // the workdir (or anywhere, when unknown) stays proven.
+      if (positional.length === 1) {
+        clearBindingsUnder(state, state.workdir);
+      } else {
+        clearAllBindings(state);
+      }
+      return true;
+    }
+    if (/[\\/]$/.test(dest) || dest === "." || !baseName(dest).includes(".")) {
+      clearBindingsUnder(state, dest);
+    } else {
+      setBinding(state, dest, null);
+    }
+    return true;
+  }
+
   const copyVerb = segment.match(
     /^\s*(copy-item|move-item|rename-item|copy|move|xcopy|robocopy|cp|mv)\b/i,
   );
@@ -839,6 +894,8 @@ interface SegmentContext {
   heredoc?: boolean;
   /** Shell whose variable syntax applies to this segment. */
   shell?: "cmd" | "powershell" | "other";
+  /** Nesting depth of decoded -EncodedCommand payloads. */
+  encodedDepth?: number;
 }
 
 const PROVEN: SegmentContext = {
@@ -889,8 +946,84 @@ function processChain(
       writeUnproven: inherited.writeUnproven || orFallback || conditionalGate,
       heredoc: inherited.heredoc,
       shell: inherited.shell,
+      encodedDepth: inherited.encodedDepth,
     });
   });
+}
+
+/**
+ * Payloads of every PowerShell -EncodedCommand in a segment,
+ * including the -enc/-e/-ec abbreviations (PowerShell accepts any
+ * unambiguous prefix of the parameter name) and the
+ * -EncodedCommand:<payload> form. A flag with no payload yields
+ * null: the command is opaque and must block a safe verdict.
+ */
+function findEncodedCommands(segment: string): Array<string | null> {
+  const payloads: Array<string | null> = [];
+  const invocation =
+    /(?:^|[\s"'(;{&|])(?:[^\s"']*[\\/])?(?:powershell|pwsh)(\.exe)?\b/gi;
+  while (invocation.exec(segment) !== null) {
+    // Flatten quoted groups: Start-Process -ArgumentList '-enc <b64>'
+    // carries the flag and payload inside one quoted token.
+    const tokens = tokenize(segment.slice(invocation.lastIndex))
+      .flatMap((t) => t.split(/[\s,]+/))
+      .filter((t) => t !== "");
+    for (let i = 0; i < tokens.length; i++) {
+      const flag = (tokens[i] ?? "").match(/^-([A-Za-z]+)(?:[:=]([\s\S]*))?$/);
+      if (!flag?.[1]) continue;
+      const name = flag[1].toLowerCase();
+      // -ec is a documented abbreviation although it is not a
+      // prefix of the full parameter name.
+      if (name !== "ec" && !"encodedcommand".startsWith(name)) continue;
+      if (flag[2]) {
+        payloads.push(flag[2]);
+      } else {
+        const next = tokens[i + 1];
+        if (next && !next.startsWith("-")) {
+          // A payload split by a Dockerfile line continuation joins
+          // back together while it is not yet a whole base64 block.
+          let payload = next;
+          let j = i + 1;
+          while (
+            payload.replace(/\s+/g, "").length % 4 !== 0 &&
+            /^[A-Za-z0-9+/=]+$/.test(tokens[j + 1] ?? "")
+          ) {
+            j += 1;
+            payload += tokens[j] ?? "";
+          }
+          payloads.push(payload);
+        } else {
+          payloads.push(null);
+        }
+      }
+      break;
+    }
+  }
+  return payloads;
+}
+
+/**
+ * Decode a -EncodedCommand payload: base64 of UTF-16LE text.
+ * Anything else (missing payload, a variable that cannot be
+ * derived, malformed base64, odd byte count, non-printable or
+ * non-ASCII decoded text) returns null and the caller blocks a
+ * safe verdict instead of guessing what would have run.
+ */
+function decodeEncodedCommand(payload: string | null): string | null {
+  if (!payload) return null;
+  const compact = payload.replace(/\s+/g, "");
+  if (compact === "" || hasUnresolvedVar(compact)) return null;
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(compact)) return null;
+  const padded = compact + "=".repeat((4 - (compact.length % 4)) % 4);
+  const bytes = Buffer.from(padded, "base64");
+  if (bytes.length === 0 || bytes.length % 2 !== 0) return null;
+  const text = bytes.toString("utf16le");
+  if (!/^[\t\r\n\x20-\x7e\ufeff]*$/.test(text)) return null;
+  const roundTrip = Buffer.from(text, "utf16le")
+    .toString("base64")
+    .replace(/=+$/, "");
+  if (roundTrip !== compact.replace(/=+$/, "")) return null;
+  return text.replace(/^\ufeff/, "");
 }
 
 /**
@@ -955,6 +1088,39 @@ function processSegment(
   }
   const commentAt = segment.search(/\s#/);
   if (commentAt >= 0) segment = segment.slice(0, commentAt);
+
+  // PowerShell -EncodedCommand (and -enc/-e/-ec): decode the
+  // base64 UTF-16LE payload and analyze it as a normal PowerShell
+  // command, so an encoded uninstall negates, an encoded overwrite
+  // clears bindings and an encoded classic feature counts. A
+  // payload that cannot be decoded is opaque: it blocks a safe
+  // verdict, like an unanalyzable heredoc.
+  const encoded = findEncodedCommands(segment);
+  if (encoded.length > 0) {
+    for (const payload of encoded) {
+      const decoded =
+        (ctx.encodedDepth ?? 0) >= 5 ? null : decodeEncodedCommand(payload);
+      if (decoded === null) {
+        state.stage.opaqueUnproven = true;
+        clearAllBindings(state);
+      } else if (decoded.trim() !== "") {
+        processChain(state, decoded.replace(/\r?\n/g, " ; "), {
+          ...ctx,
+          shell: "powershell",
+          encodedDepth: (ctx.encodedDepth ?? 0) + 1,
+        });
+      }
+    }
+    // Plain-text verbs outside the payload still run; only return
+    // early when the encoded command is the whole segment.
+    let stripped = segment;
+    for (const payload of encoded) {
+      if (payload) stripped = stripped.replace(payload, "");
+    }
+    if (!UNINSTALL_TOKEN.test(stripped) && !INSTALL_VERB.test(stripped)) {
+      return;
+    }
+  }
 
   if (processFileWrite(state, segment, ctx.writeUnproven)) return;
 
@@ -1130,7 +1296,13 @@ function processCopy(
  * unknown variable, or an ARG with no default that no global ARG
  * supplies, is unknown and any destination through it is treated
  * conservatively. ENV supports both `ENV name=value ...` and the
- * legacy `ENV name value with spaces` form.
+ * legacy `ENV name value with spaces` form. When ENV and ARG share
+ * a name in a stage, the ENV value wins for every later
+ * substitution regardless of declaration order (Dockerfile
+ * semantics): an ARG declared after the ENV does not overwrite it,
+ * and an ENV declared after the ARG replaces it. Names are matched
+ * case-insensitively for precedence, as Windows environment names
+ * are, so a case variant cannot smuggle the ARG value back in.
  */
 function recordVarDeclaration(
   vars: Map<string, StageVar>,
@@ -1140,6 +1312,23 @@ function recordVarDeclaration(
 ): void {
   const isEnv = instruction === "ENV";
   const store = (name: string, rawValue: string | null): void => {
+    if (!isEnv) {
+      // ENV wins over ARG of the same name, whatever the order: an
+      // ARG declared after the ENV (with or without a default, and
+      // including one redeclared from a global ARG or inherited
+      // through a stage alias) never overwrites the ENV value.
+      for (const [key, entry] of vars) {
+        if (entry.env && key.toLowerCase() === name.toLowerCase()) return;
+      }
+    } else {
+      // A new ENV replaces any ARG (or earlier ENV) of the same
+      // name, including a case variant of it.
+      for (const key of [...vars.keys()]) {
+        if (key !== name && key.toLowerCase() === name.toLowerCase()) {
+          vars.delete(key);
+        }
+      }
+    }
     if (rawValue === null) {
       // ARG without a default inherits the global ARG value when
       // one exists; otherwise the build may supply anything.
@@ -1285,6 +1474,7 @@ export function dockerfileStages(content: string): DockerfileStage[] {
         bakedInKbs: fixedTagKbs(image),
         unprovenKbs: [],
         heredocUnproven: false,
+        opaqueUnproven: false,
       };
       state = {
         stage,
@@ -1309,6 +1499,7 @@ export function dockerfileStages(content: string): DockerfileStage[] {
         stage.bakedInKbs = [...parent.stage.bakedInKbs];
         stage.unprovenKbs = [...parent.stage.unprovenKbs];
         stage.heredocUnproven = parent.stage.heredocUnproven;
+        stage.opaqueUnproven = parent.stage.opaqueUnproven;
         state.fileKbs = new Map(parent.fileKbs);
         state.workdir = parent.workdir;
         state.workdirUnknown = parent.workdirUnknown;
@@ -1443,6 +1634,7 @@ export interface JudgeImageOptions {
   bakedInKbs?: string[];
   unprovenKbs?: string[];
   heredocUnproven?: boolean;
+  opaqueUnproven?: boolean;
 }
 
 /** Exact KBs for the OS/framework combo derivable from an image tag. */
@@ -1518,18 +1710,22 @@ export function judgeImage(
 ): ImageJudgment {
   const judgment = judgeImageInner(image, kbInstalls, unrecognizedKbs, options);
   if (
-    options.heredocUnproven &&
+    (options.heredocUnproven || options.opaqueUnproven) &&
     (judgment.verdict === "PATCHED" || judgment.verdict === "NOT-AFFECTED")
   ) {
-    // A heredoc that could not be analyzed may have removed the
-    // fix or added classic ASP.NET; safe is unproven.
+    // A heredoc or encoded command that could not be analyzed may
+    // have removed the fix or added classic ASP.NET; safe is
+    // unproven.
+    const opaque = options.opaqueUnproven
+      ? "a PowerShell -EncodedCommand that could not be decoded"
+      : "a heredoc that could not be analyzed (unterminated, or run by a non-shell interpreter)";
     return {
       verdict: "AT-RISK",
       reason:
-        "The final stage contains a heredoc that could not be analyzed (unterminated, or run by a non-shell interpreter), so it may have changed the patch state. " +
+        `The final stage contains ${opaque}, so it may have changed the patch state. ` +
         judgment.reason,
       action:
-        "Rewrite the heredoc as plain RUN/COPY lines iisgate can judge, or supply host evidence for the shipped image.",
+        "Rewrite it as plain RUN/COPY lines iisgate can judge, or supply host evidence for the shipped image.",
     };
   }
   return judgment;
@@ -2490,6 +2686,7 @@ export function scanTree(root: string, ignoreDirs: string[] = []): ScanResult {
         bakedInKbs: stage.bakedInKbs,
         unprovenKbs: stage.unprovenKbs,
         heredocUnproven: stage.heredocUnproven,
+        opaqueUnproven: stage.opaqueUnproven,
       },
     );
     let verdict = j.verdict;

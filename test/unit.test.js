@@ -695,6 +695,7 @@ function judgeDockerfile(df) {
       bakedInKbs: stage.bakedInKbs,
       unprovenKbs: stage.unprovenKbs,
       heredocUnproven: stage.heredocUnproven,
+      opaqueUnproven: stage.opaqueUnproven,
     },
   );
 }
@@ -1044,6 +1045,198 @@ test("heredoc bodies are analyzed, never silently skipped", () => {
     dockerfileKbInstalls(
       sc + bound + "COPY <<EOF C:\\other\\note.txt\nhi\nEOF\n" + install,
     ),
+    ["KB5137287"],
+  );
+});
+
+test("ENV wins over ARG of the same name regardless of order", () => {
+  const sc =
+    "FROM mcr.microsoft.com/windows/servercore/iis:windowsservercore-ltsc2022\n";
+  const bound = "COPY KB5137287.msu C:\\app\\update.msu\n";
+  const install = "RUN wusa.exe C:\\app\\update.msu /quiet\n";
+  for (const df of [
+    // ENV declared before ARG: the ARG value must not take over.
+    sc +
+      "ENV APP=C:\\app\nARG APP=C:\\other\n" +
+      bound +
+      "COPY evil/ $APP/\n" +
+      install,
+    sc +
+      "ENV APP=C:\\app\nARG APP=C:\\other\n" +
+      bound +
+      "WORKDIR $APP\nCOPY evil/ .\n" +
+      install,
+    sc +
+      "ENV APP C:\\app\nARG APP=C:\\other\n" +
+      bound +
+      "COPY evil/ $APP/\n" +
+      install,
+    sc + "ENV APP=C:\\app\nARG APP\n" + bound + "COPY evil/ $APP/\n" + install,
+    // A global ARG redeclared after the ENV still loses to the ENV.
+    "ARG APP=C:\\other\n" +
+      sc +
+      "ENV APP=C:\\app\nARG APP\n" +
+      bound +
+      "COPY evil/ $APP/\n" +
+      install,
+    // Shell-level references resolve to the ENV value too.
+    sc +
+      "ENV APP=C:\\app\nARG APP=C:\\other\n" +
+      bound +
+      "RUN copy evil.msu %APP%\\update.msu\n" +
+      install,
+    sc +
+      "ENV APP=C:\\app\nARG APP=C:\\other\n" +
+      bound +
+      'RUN powershell -Command "Copy-Item evil.msu $env:APP\\update.msu"\n' +
+      install,
+    // ARG first, ENV second: the ENV value wins as well.
+    sc +
+      "ARG APP=C:\\other\nENV APP=C:\\app\n" +
+      bound +
+      "COPY evil/ $APP/\n" +
+      install,
+  ]) {
+    assert.deepEqual(dockerfileKbInstalls(df), [], df);
+    assert.equal(judgeDockerfile(df).verdict, "AT-RISK", df);
+  }
+  // The exact KB of a fixed tag named through ENV, with a decoy ARG
+  // of the same name after it, still negates the baked-in fix.
+  for (const run of [
+    "RUN wusa.exe /uninstall /kb:$KB /quiet\n",
+    "RUN wusa.exe /uninstall /kb:%KB% /quiet\n",
+    'RUN powershell -Command "wusa.exe /uninstall /kb:$env:KB"\n',
+  ]) {
+    const df = FIXED481 + "ENV KB=5137284\nARG KB=1111111\n" + run;
+    assert.equal(judgeDockerfile(df).verdict, "AT-RISK", df);
+  }
+  // Controls: ENV pointing elsewhere keeps the binding even when a
+  // later ARG names the bound directory, and a later ENV redefine
+  // replaces the earlier ENV value.
+  assert.deepEqual(
+    dockerfileKbInstalls(
+      sc +
+        "ENV APP=C:\\other\nARG APP=C:\\app\n" +
+        bound +
+        "COPY evil/ $APP/\n" +
+        install,
+    ),
+    ["KB5137287"],
+  );
+  assert.deepEqual(
+    dockerfileKbInstalls(
+      sc +
+        "ENV APP=C:\\app\nARG APP=C:\\other\nENV APP=C:\\other\n" +
+        bound +
+        "COPY evil/ $APP/\n" +
+        install,
+    ),
+    ["KB5137287"],
+  );
+});
+
+test("PowerShell -EncodedCommand is decoded and analyzed", () => {
+  const sc =
+    "FROM mcr.microsoft.com/windows/servercore/iis:windowsservercore-ltsc2022\n";
+  const core =
+    "FROM mcr.microsoft.com/dotnet/aspnet:8.0-windowsservercore-ltsc2022\n";
+  const bound = "COPY KB5137287.msu C:\\app\\update.msu\n";
+  const install = "RUN wusa.exe C:\\app\\update.msu /quiet\n";
+  const enc = (s) => Buffer.from(s, "utf16le").toString("base64");
+  const uninstall = enc("wusa.exe /uninstall /kb:5137284 /quiet");
+  // Every spelling of the flag negates the baked-in fixed-tag KB.
+  for (const flag of ["-EncodedCommand", "-enc", "-e", "-ec"]) {
+    const df = FIXED481 + `RUN powershell ${flag} ${uninstall}\n`;
+    assert.equal(judgeDockerfile(df).verdict, "AT-RISK", df);
+  }
+  for (const df of [
+    FIXED481 + `RUN pwsh.exe -NoProfile -EncodedCommand:${uninstall}\n`,
+    FIXED481 + `RUN cmd /c powershell -enc ${uninstall}\n`,
+    FIXED481 + `RUN powershell -Command "powershell -enc ${uninstall}"\n`,
+    // An encoded classic feature counts on a Core image.
+    core +
+      `RUN powershell -enc ${enc("Install-WindowsFeature Web-Asp-Net45")}\n`,
+    // An encoded overwrite deletes the package binding.
+    sc +
+      bound +
+      `RUN powershell -enc ${enc("Copy-Item evil.msu C:\\app\\update.msu")}\n` +
+      install,
+  ]) {
+    assert.equal(judgeDockerfile(df).verdict, "AT-RISK", df);
+  }
+  assert.deepEqual(
+    dockerfileKbInstalls(
+      sc +
+        bound +
+        `RUN powershell -enc ${enc("Copy-Item evil.msu C:\\app\\update.msu")}\n` +
+        install,
+    ),
+    [],
+  );
+  // A payload that cannot be decoded blocks a safe verdict.
+  for (const df of [
+    FIXED481 + "RUN powershell -EncodedCommand not-base64!!!\n",
+    FIXED481 + "RUN powershell -EncodedCommand\n",
+    FIXED481 + "RUN powershell -enc $PAYLOAD\n",
+    core + "RUN powershell -enc not-base64!!!\n",
+  ]) {
+    assert.equal(judgeDockerfile(df).verdict, "AT-RISK", df);
+  }
+  // Controls: a benign encoded command and an encoded uninstall of
+  // a different KB keep PATCHED; an encoded install counts like a
+  // plain one; echo narration of an encoded command does nothing.
+  assert.equal(
+    judgeDockerfile(
+      FIXED481 + `RUN powershell -EncodedCommand ${enc("Write-Host hello")}\n`,
+    ).verdict,
+    "PATCHED",
+  );
+  assert.equal(
+    judgeDockerfile(
+      FIXED481 +
+        `RUN powershell -enc ${enc("wusa.exe /uninstall /kb:5137287 /quiet")}\n`,
+    ).verdict,
+    "PATCHED",
+  );
+  assert.deepEqual(
+    dockerfileKbInstalls(
+      sc + `RUN powershell -enc ${enc("wusa.exe C:\\KB5137287.msu /quiet")}\n`,
+    ),
+    ["KB5137287"],
+  );
+  assert.equal(
+    judgeDockerfile(
+      FIXED481 + `RUN echo powershell -EncodedCommand ${uninstall}\n`,
+    ).verdict,
+    "PATCHED",
+  );
+});
+
+test("expand.exe overwrites bound package files", () => {
+  const sc =
+    "FROM mcr.microsoft.com/windows/servercore/iis:windowsservercore-ltsc2022\n";
+  const bound = "COPY KB5137287.msu C:\\app\\update.msu\n";
+  const install = "RUN wusa.exe C:\\app\\update.msu /quiet\n";
+  for (const run of [
+    "RUN expand evil.cab C:\\app\\update.msu\n",
+    "RUN expand.exe -r evil.cab C:\\app\\\n",
+    "RUN expand evil.cab -f:* C:\\app\n",
+    "RUN C:\\Windows\\System32\\expand.exe evil.cab C:\\app\\update.msu\n",
+  ]) {
+    const df = sc + bound + run + install;
+    assert.deepEqual(dockerfileKbInstalls(df), [], df);
+    assert.equal(judgeDockerfile(df).verdict, "AT-RISK", df);
+  }
+  // Controls: expanding elsewhere, and listing a cabinet with -d,
+  // keep the binding.
+  assert.deepEqual(
+    dockerfileKbInstalls(
+      sc + bound + "RUN expand evil.cab C:\\other\\x.msu\n" + install,
+    ),
+    ["KB5137287"],
+  );
+  assert.deepEqual(
+    dockerfileKbInstalls(sc + bound + "RUN expand -d evil.cab\n" + install),
     ["KB5137287"],
   );
 });

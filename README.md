@@ -89,19 +89,24 @@ inherited stage alias) is AT-RISK, while removing a different KB
 does not negate it and reinstalling the exact KB restores PATCHED. A
 downloaded or copied package file only counts while it is still bound
 to that KB: if a later COPY, download (including a .NET WebClient
-`DownloadFile`) or archive extraction (including `7z x -o<dest>`)
-overwrites the file, the binding is gone, and a directory COPY or ADD
-deletes every binding under its destination directory. ARG and ENV
-literals declared in the stage are substituted when a COPY/ADD
-destination, WORKDIR or RUN path is judged, so `COPY evil/ ${APP}/`
-with `ARG APP=C:\app` deletes the bindings under `C:\app`; a
-destination written through a variable that cannot be derived from
-the stage deletes every binding, because it may land anywhere.
-Heredoc bodies (`RUN <<EOF`) are analyzed as commands for
-uninstalls, classic features and overwrites, a COPY heredoc
-overwrites its destination, and a heredoc that cannot be analyzed
-(unterminated, or run by a non-shell interpreter) blocks a safe
-verdict; an install inside a heredoc is never positive evidence. An
+`DownloadFile`), archive extraction (including `7z x -o<dest>`) or
+`expand.exe` decompression overwrites the file, the binding is gone,
+and a directory COPY or ADD deletes every binding under its
+destination directory. ARG and ENV literals declared in the stage
+are substituted when a COPY/ADD destination, WORKDIR or RUN path is
+judged, so `COPY evil/ ${APP}/` with `ARG APP=C:\app` deletes the
+bindings under `C:\app`; when ENV and ARG share a name the ENV value
+wins regardless of declaration order, and a destination written
+through a variable that cannot be derived from the stage deletes
+every binding, because it may land anywhere. Heredoc bodies
+(`RUN <<EOF`) are analyzed as commands for uninstalls, classic
+features and overwrites, a COPY heredoc overwrites its destination,
+and a heredoc that cannot be analyzed (unterminated, or run by a
+non-shell interpreter) blocks a safe verdict; an install inside a
+heredoc is never positive evidence. A PowerShell `-EncodedCommand`
+(including `-enc`, `-e` and `-ec`) is decoded from base64 UTF-16LE
+and analyzed as a normal command, and a payload that cannot be
+decoded blocks a safe verdict. An
 error-masked install (for example `wusa ... || exit 0`) or a
 conditional install (for example gated on
 `if exist`) is not positive evidence, because the build can succeed
