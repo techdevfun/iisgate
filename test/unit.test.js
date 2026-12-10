@@ -1537,3 +1537,174 @@ test("Windows path spellings of the bound file delete its binding", () => {
     ["KB5137287"],
   );
 });
+
+test("PowerShell splatting expands like named and positional args", () => {
+  const sc =
+    "FROM mcr.microsoft.com/windows/servercore/iis:windowsservercore-ltsc2022\n";
+  const bound = "COPY KB5137287.msu C:\\app\\update.msu\n";
+  const install = "RUN wusa.exe C:\\app\\update.msu /quiet\n";
+  const enc = (s) => Buffer.from(s, "utf16le").toString("base64");
+  for (const run of [
+    "RUN powershell -Command \"$p=@{Path='C:\\app\\update.msu'}; ri @p\"\n",
+    "RUN powershell -Command \"$a=@('C:\\app\\update.msu'); ri @a\"\n",
+    "RUN powershell -Command \"$p=@{Path='C:\\app\\update.msu'}; Remove-Item @p\"\n",
+    "RUN powershell -Command \"$p=@{Path='C:\\app\\update.msu';Value='evil'}; sc @p\"\n",
+    "RUN powershell -Command \"$p=@{Path='C:\\evil.msu';Destination='C:\\app\\update.msu'}; cpi @p\"\n",
+    "RUN powershell -Command \"$a=@('C:\\evil.msu','C:\\app\\update.msu'); mi @a\"\n",
+    "RUN powershell -Command \"$p=@{Path='C:\\app\\update.msu';NewName='old.msu'}; rni @p\"\n",
+    "RUN powershell -Command \"$p=@{Path='C:\\app\\update.msu'}; echo evil | Export-Csv @p\"\n",
+    // Mutation and reassignment before the splat still resolve.
+    "RUN powershell -Command \"$p=@{Path='C:\\other\\x.msu'}; $p.Path='C:\\app\\update.msu'; ri @p\"\n",
+    "RUN powershell -Command \"$p=@{Path='C:\\other\\x.msu'}; $p=@{Path='C:\\app\\update.msu'}; ri @p\"\n",
+    "RUN powershell -Command \"$a=@(); $a+='C:\\app\\update.msu'; ri @a\"\n",
+    // A splat that cannot be resolved blocks a safe verdict.
+    'RUN powershell -Command "ri @p"\n',
+    // Heredoc and encoded forms splat the same way.
+    "RUN powershell <<EOF\n$p=@{Path='C:\\app\\update.msu'}\nri @p\nEOF\n",
+    `RUN powershell -enc ${enc("$p=@{Path='C:\\app\\update.msu'}; ri @p")}\n`,
+  ]) {
+    const df = sc + bound + run + install;
+    assert.deepEqual(dockerfileKbInstalls(df), [], run);
+    assert.equal(judgeDockerfile(df).verdict, "AT-RISK", run);
+  }
+  // Splat uninstall of the fixed tag negates the baked-in fix.
+  assert.equal(
+    judgeDockerfile(
+      FIXED481 +
+        "RUN powershell -Command \"$a=@('/uninstall','/kb:5137284'); wusa.exe @a\"\n",
+    ).verdict,
+    "AT-RISK",
+  );
+  // Controls: splat elsewhere, a benign splat verb and a splat
+  // uninstall of a different KB keep PATCHED.
+  for (const run of [
+    "RUN powershell -Command \"$p=@{Path='C:\\other\\x.msu'}; ri @p\"\n",
+    'RUN powershell -Command "Write-Host @p"\n',
+    "RUN echo ri @p\n",
+  ]) {
+    assert.deepEqual(
+      dockerfileKbInstalls(sc + bound + run + install),
+      ["KB5137287"],
+      run,
+    );
+  }
+  assert.equal(
+    judgeDockerfile(
+      FIXED481 +
+        "RUN powershell -Command \"$a=@('/uninstall','/kb:5137287'); wusa.exe @a\"\n",
+    ).verdict,
+    "PATCHED",
+  );
+});
+
+test("concatenated paths, scriptblocks and Export-Csv delete bindings", () => {
+  const sc =
+    "FROM mcr.microsoft.com/windows/servercore/iis:windowsservercore-ltsc2022\n";
+  const bound = "COPY KB5137287.msu C:\\app\\update.msu\n";
+  const install = "RUN wusa.exe C:\\app\\update.msu /quiet\n";
+  for (const run of [
+    "RUN powershell -Command \"ri ('C:\\app\\upd'+'ate.msu')\"\n",
+    "RUN powershell -Command \"cpi C:\\evil.msu ('C:\\app\\upd'+'ate.msu')\"\n",
+    "RUN powershell -Command \"sc ('C:\\app\\upd'+'ate.msu') evil\"\n",
+    "RUN powershell -Command \"ri -Path ('C:\\app\\upd'+'ate.msu')\"\n",
+    "RUN powershell -Command \"ri @('C:\\app\\update.msu')\"\n",
+    'RUN powershell -Command "Invoke-Command -ScriptBlock { ri C:\\app\\update.msu }"\n',
+    'RUN powershell -Command "icm -ScriptBlock { ri C:\\app\\update.msu }"\n',
+    "RUN powershell -Command \"'C:\\app\\update.msu' | ForEach-Object { ri $_ }\"\n",
+    "RUN powershell -Command \"'C:\\app\\update.msu' | % { ri $_ }\"\n",
+    "RUN powershell -Command \"foreach ($f in 'C:\\app\\update.msu') { ri $f }\"\n",
+    'RUN powershell -Command "$sb={ ri C:\\app\\update.msu }; & $sb"\n',
+    'RUN powershell -Command "function Remove-Pkg { ri C:\\app\\update.msu }; Remove-Pkg"\n',
+    'RUN powershell -Command "echo evil | Export-Csv -Path C:\\app\\update.msu"\n',
+    'RUN powershell -Command "echo evil | epcsv C:\\app\\update.msu"\n',
+    "RUN powershell -Command \"echo evil | Export-Csv -Path ('C:\\app\\upd'+'ate.msu')\"\n",
+  ]) {
+    const df = sc + bound + run + install;
+    assert.deepEqual(dockerfileKbInstalls(df), [], run);
+    assert.equal(judgeDockerfile(df).verdict, "AT-RISK", run);
+  }
+  assert.equal(
+    judgeDockerfile(
+      FIXED481 +
+        'RUN powershell -Command "Invoke-Command -ScriptBlock { wusa.exe /uninstall /kb:5137284 }"\n',
+    ).verdict,
+    "AT-RISK",
+  );
+  // Controls: the same forms elsewhere, a benign scriptblock and a
+  // function that is never called keep the binding.
+  for (const run of [
+    "RUN powershell -Command \"ri ('C:\\other\\upd'+'ate.msu')\"\n",
+    'RUN powershell -Command "Invoke-Command -ScriptBlock { Write-Host hello }"\n',
+    'RUN powershell -Command "Invoke-Command -ScriptBlock { ri C:\\other\\x.msu }"\n',
+    "RUN powershell -Command \"'C:\\other\\x.msu' | ForEach-Object { ri $_ }\"\n",
+    'RUN powershell -Command "function Remove-Pkg { ri C:\\app\\update.msu }"\n',
+    'RUN powershell -Command "echo evil | Export-Csv -Path C:\\other\\x.msu"\n',
+  ]) {
+    assert.deepEqual(
+      dockerfileKbInstalls(sc + bound + run + install),
+      ["KB5137287"],
+      run,
+    );
+  }
+});
+
+test("root-relative, drive-relative, relative and UNC-self paths hit bindings", () => {
+  const sc =
+    "FROM mcr.microsoft.com/windows/servercore/iis:windowsservercore-ltsc2022\n";
+  const bound = "COPY KB5137287.msu C:\\app\\update.msu\n";
+  const install = "RUN wusa.exe C:\\app\\update.msu /quiet\n";
+  for (const run of [
+    "RUN ri \\app\\update.msu\n",
+    "RUN cpi C:\\evil.msu \\app\\update.msu\n",
+    "RUN sc \\app\\update.msu evil\n",
+    "RUN ri C:app\\update.msu\n",
+    "RUN cpi C:\\evil.msu C:app\\update.msu\n",
+    // No WORKDIR: a relative write may land on the bound file.
+    "RUN ri update.msu\n",
+    "RUN ri app\\update.msu\n",
+    "COPY evil.msu update.msu\n",
+    "RUN ri \\\\localhost\\C$\\app\\update.msu\n",
+    "RUN ri \\\\.\\C$\\app\\update.msu\n",
+    "RUN ri \\\\127.0.0.1\\C$\\app\\update.msu\n",
+    "RUN cpi C:\\evil.msu \\\\localhost\\C$\\app\\update.msu\n",
+  ]) {
+    const df = sc + bound + run + install;
+    assert.deepEqual(dockerfileKbInstalls(df), [], run);
+    assert.equal(judgeDockerfile(df).verdict, "AT-RISK", run);
+  }
+  // Controls: the same spellings elsewhere, an admin share on
+  // another host, and a relative write under a known WORKDIR
+  // elsewhere keep the binding. Binding or installing through the
+  // self admin share names the same local file.
+  for (const run of [
+    "RUN ri \\other\\update.msu\n",
+    "RUN ri C:other\\update.msu\n",
+    "RUN ri other\\update.msu\n",
+    "RUN ri \\\\server01\\C$\\app\\update.msu\n",
+    "RUN ri \\\\localhost\\C$\\other\\update.msu\n",
+  ]) {
+    assert.deepEqual(
+      dockerfileKbInstalls(sc + bound + run + install),
+      ["KB5137287"],
+      run,
+    );
+  }
+  assert.deepEqual(
+    dockerfileKbInstalls(
+      sc + bound + "WORKDIR C:\\other\nRUN ri update.msu\n" + install,
+    ),
+    ["KB5137287"],
+  );
+  assert.deepEqual(
+    dockerfileKbInstalls(
+      sc + "COPY KB5137287.msu \\\\localhost\\C$\\app\\update.msu\n" + install,
+    ),
+    ["KB5137287"],
+  );
+  assert.deepEqual(
+    dockerfileKbInstalls(
+      sc + bound + "RUN wusa.exe \\\\localhost\\C$\\app\\update.msu /quiet\n",
+    ),
+    ["KB5137287"],
+  );
+});

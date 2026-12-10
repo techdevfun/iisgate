@@ -696,3 +696,97 @@ test("alias, backtick and path-spelling traps exit 1", () => {
     assert.equal(JSON.parse(r.stdout).overall, "PATCHED", name);
   }
 });
+
+test("splat, concat-path, scriptblock, Export-Csv and path traps exit 1", () => {
+  const fixed =
+    "FROM mcr.microsoft.com/dotnet/framework/aspnet:4.8.1-windowsservercore-ltsc2022-20261208\n";
+  const sc =
+    "FROM mcr.microsoft.com/windows/servercore/iis:windowsservercore-ltsc2022\n";
+  const bound = "COPY KB5137287.msu C:\\app\\update.msu\n";
+  const install = "RUN wusa.exe C:\\app\\update.msu /quiet\n";
+  const cases = {
+    "splat hash ri":
+      sc +
+      bound +
+      "RUN powershell -Command \"$p=@{Path='C:\\app\\update.msu'}; ri @p\"\n" +
+      install,
+    "splat array ri":
+      sc +
+      bound +
+      "RUN powershell -Command \"$a=@('C:\\app\\update.msu'); ri @a\"\n" +
+      install,
+    "splat sc":
+      sc +
+      bound +
+      "RUN powershell -Command \"$p=@{Path='C:\\app\\update.msu';Value='evil'}; sc @p\"\n" +
+      install,
+    "splat wusa uninstall":
+      fixed +
+      "RUN powershell -Command \"$a=@('/uninstall','/kb:5137284'); wusa.exe @a\"\n",
+    "concat path ri":
+      sc +
+      bound +
+      "RUN powershell -Command \"ri ('C:\\app\\upd'+'ate.msu')\"\n" +
+      install,
+    "Invoke-Command scriptblock":
+      sc +
+      bound +
+      'RUN powershell -Command "Invoke-Command -ScriptBlock { ri C:\\app\\update.msu }"\n' +
+      install,
+    "ForEach-Object pipeline":
+      sc +
+      bound +
+      "RUN powershell -Command \"'C:\\app\\update.msu' | ForEach-Object { ri $_ }\"\n" +
+      install,
+    "Export-Csv pipeline":
+      sc +
+      bound +
+      'RUN powershell -Command "echo evil | Export-Csv -Path C:\\app\\update.msu"\n' +
+      install,
+    "epcsv pipeline":
+      sc +
+      bound +
+      'RUN powershell -Command "echo evil | epcsv C:\\app\\update.msu"\n' +
+      install,
+    "root-relative ri": sc + bound + "RUN ri \\app\\update.msu\n" + install,
+    "drive-relative ri": sc + bound + "RUN ri C:app\\update.msu\n" + install,
+    "relative ri no workdir": sc + bound + "RUN ri update.msu\n" + install,
+    "UNC localhost admin share":
+      sc + bound + "RUN ri \\\\localhost\\C$\\app\\update.msu\n" + install,
+    "UNC dot admin share":
+      sc + bound + "RUN ri \\\\.\\C$\\app\\update.msu\n" + install,
+    "UNC loopback admin share":
+      sc + bound + "RUN ri \\\\127.0.0.1\\C$\\app\\update.msu\n" + install,
+  };
+  for (const [name, dockerfile] of Object.entries(cases)) {
+    const dir = tempTree({ Dockerfile: dockerfile });
+    const r = run(["scan", dir, "--json"]);
+    assert.equal(r.code, 1, name);
+    assert.equal(JSON.parse(r.stdout).overall, "AT-RISK", name);
+  }
+  const controls = {
+    "splat elsewhere":
+      sc +
+      bound +
+      "RUN powershell -Command \"$p=@{Path='C:\\other\\x.msu'}; ri @p\"\n" +
+      install,
+    "scriptblock benign":
+      sc +
+      bound +
+      'RUN powershell -Command "Invoke-Command -ScriptBlock { Write-Host hello }"\n' +
+      install,
+    "Export-Csv elsewhere":
+      sc +
+      bound +
+      'RUN powershell -Command "echo evil | Export-Csv -Path C:\\other\\x.msu"\n' +
+      install,
+    "UNC other host":
+      sc + bound + "RUN ri \\\\server01\\C$\\app\\update.msu\n" + install,
+  };
+  for (const [name, dockerfile] of Object.entries(controls)) {
+    const dir = tempTree({ Dockerfile: dockerfile });
+    const r = run(["scan", dir, "--json"]);
+    assert.equal(r.code, 0, name);
+    assert.equal(JSON.parse(r.stdout).overall, "PATCHED", name);
+  }
+});

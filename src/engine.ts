@@ -250,6 +250,11 @@ function splitCommandsWithOps(body: string): {
   const ops: string[] = [];
   let current = "";
   let quote: string | null = null;
+  // Separators inside a scriptblock, hashtable, array literal or
+  // parenthesized expression belong to that construct, not to the
+  // command chain: @{Path='x';Force=$true} and { ri x; ri y } are
+  // one segment each and are analyzed as such downstream.
+  let depth = 0;
   for (let i = 0; i < body.length; i++) {
     const ch = body[i] ?? "";
     if (quote) {
@@ -259,6 +264,20 @@ function splitCommandsWithOps(body: string): {
     }
     if (ch === '"' || ch === "'") {
       quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === "{" || ch === "(" || ch === "[") {
+      depth += 1;
+      current += ch;
+      continue;
+    }
+    if (ch === "}" || ch === ")" || ch === "]") {
+      depth = Math.max(0, depth - 1);
+      current += ch;
+      continue;
+    }
+    if (depth > 0) {
       current += ch;
       continue;
     }
@@ -278,6 +297,7 @@ function splitCommandsWithOps(body: string): {
     }
     if (
       ch === "&" &&
+      current.trim() !== "" &&
       body[i - 1] !== ">" &&
       body[i - 1] !== "<" &&
       body[i + 1] !== ">"
@@ -370,8 +390,16 @@ function restoreEscaped(text: string): string {
  * directory is a different file and proves nothing. Windows spellings
  * of the same file are folded together: an extended-length or device
  * prefix (\\?\C:\..., \\.\C:\..., \\?\UNC\server\share\...) names the
- * plain path, and Win32 strips a trailing dot or space from every
- * path component, so update.msu. is update.msu.
+ * plain path, an admin share on this same machine
+ * (\\localhost\C$\..., \\.\C$\..., \\127.0.0.1\C$\...) names the local
+ * drive path, and Win32 strips a trailing dot or space from every
+ * path component, so update.msu. is update.msu. A root-relative path
+ * (\app\update.msu) keeps its leading slash with no drive, a
+ * drive-relative path (C:app\update.msu) keeps its drive with no
+ * slash, and a plain relative path with no known WORKDIR stays
+ * relative: those spellings do not prove which file they name, so
+ * they never create proof by themselves, but a write through one of
+ * them deletes any binding it may land on (see writeMayHitBinding).
  */
 function normalizePath(raw: string, workdir: string): string {
   let path = restoreEscaped(stripQuotes(raw.trim()))
@@ -380,6 +408,15 @@ function normalizePath(raw: string, workdir: string): string {
   path = path.toLowerCase();
   if (path.startsWith("//?/unc/")) {
     path = "//" + path.slice("//?/unc/".length);
+  }
+  // Admin share on this machine names the local drive path. An admin
+  // share on another host is a different machine and stays distinct.
+  const selfShare = path.match(
+    /^\/\/(?:localhost|\.|127\.0\.0\.1)\/([a-z])\$(?=\/|$)/,
+  );
+  if (selfShare?.[1]) {
+    path = selfShare[1] + ":" + path.slice(selfShare[0].length);
+    if (!path.includes("/")) path += "/";
   } else if (
     path.startsWith("//?/") ||
     path.startsWith("//./") ||
@@ -388,10 +425,11 @@ function normalizePath(raw: string, workdir: string): string {
     path = path.slice(4);
   }
   const isAbsolute = /^[a-z]:\//.test(path) || path.startsWith("/");
-  if (!isAbsolute && workdir !== "") {
+  const isDriveRelative = /^[a-z]:(?![/])/.test(path);
+  if (!isAbsolute && !isDriveRelative && workdir !== "") {
     path = workdir.replace(/\/$/, "") + "/" + path;
   }
-  const prefixMatch = path.match(/^([a-z]:\/|\/)/);
+  const prefixMatch = path.match(/^([a-z]:\/|[a-z]:|\/)/);
   const prefix = prefixMatch?.[1] ?? "";
   const rest = path.slice(prefix.length);
   const segments: string[] = [];
@@ -405,6 +443,33 @@ function normalizePath(raw: string, workdir: string): string {
     if (seg !== "") segments.push(seg);
   }
   return prefix + segments.join("/");
+}
+
+interface ParsedKey {
+  /** Drive letter with colon ("c:"), or null when none is named. */
+  drive: string | null;
+  /** Anchored at a drive root: c:/... or root-relative /... */
+  rooted: boolean;
+  segments: string[];
+}
+
+function parseKey(key: string): ParsedKey {
+  const driveMatch = key.match(/^([a-z]:)(\/?)/);
+  if (driveMatch?.[1]) {
+    return {
+      drive: driveMatch[1],
+      rooted: driveMatch[2] === "/",
+      segments: key
+        .slice(driveMatch[0].length)
+        .split("/")
+        .filter((s) => s !== ""),
+    };
+  }
+  return {
+    drive: null,
+    rooted: key.startsWith("/"),
+    segments: key.split("/").filter((s) => s !== ""),
+  };
 }
 
 /**
@@ -440,6 +505,80 @@ function segmentMatches(writeSeg: string, boundSeg: string): boolean {
   if (writeShort && matchesShort(writeShort, boundSeg)) return true;
   const boundShort = shortNameParts(boundSeg);
   return boundShort !== null && matchesShort(boundShort, writeSeg);
+}
+
+/**
+ * May a write through writeKey land on the bound file boundKey?
+ * Absolute spellings must name the same path. A root-relative write
+ * (\app\update.msu) is anchored at the root of an unnamed drive, so
+ * it may hit that path on any drive. A drive-relative (C:app\...) or
+ * plain relative (update.msu, app\update.msu) write with no known
+ * WORKDIR is anchored at an unknown current directory, so it may hit
+ * any bound path ending with its segments (on the named drive, when
+ * one is named). This only ever deletes bindings; an ambiguous
+ * spelling never proves an install by itself.
+ */
+function writeMayHitBinding(writeKey: string, boundKey: string): boolean {
+  const write = parseKey(writeKey);
+  const bound = parseKey(boundKey);
+  if (write.segments.length === 0) return false;
+  if (
+    write.drive !== null &&
+    bound.drive !== null &&
+    write.drive !== bound.drive
+  ) {
+    return false;
+  }
+  const tailMatches = (offset: number): boolean =>
+    write.segments.every((seg, i) =>
+      segmentMatches(seg, bound.segments[offset + i] ?? ""),
+    );
+  if (write.rooted) {
+    // Rooted writes name one exact path; a root-relative write may
+    // be on the bound file's drive, an absolute write must match it.
+    if (write.drive !== null && bound.drive === null) return false;
+    return write.segments.length === bound.segments.length && tailMatches(0);
+  }
+  // Unrooted write: unknown current directory, so any bound path
+  // ending with the written segments may be the file written.
+  if (write.segments.length > bound.segments.length) return false;
+  return tailMatches(bound.segments.length - write.segments.length);
+}
+
+/**
+ * May deleting or overwriting the directory destKey remove the bound
+ * file boundKey below it? Same anchoring rules as writeMayHitBinding,
+ * except the destination is a prefix of the bound path rather than
+ * the whole file path.
+ */
+function destMayCoverBinding(destKey: string, boundKey: string): boolean {
+  const dest = parseKey(destKey);
+  const bound = parseKey(boundKey);
+  if (
+    dest.drive !== null &&
+    bound.drive !== null &&
+    dest.drive !== bound.drive
+  ) {
+    return false;
+  }
+  if (dest.segments.length === 0) return true;
+  if (dest.segments.length > bound.segments.length) return false;
+  const prefixAt = (offset: number): boolean =>
+    dest.segments.every((seg, i) =>
+      segmentMatches(seg, bound.segments[offset + i] ?? ""),
+    );
+  if (dest.rooted) {
+    if (dest.drive !== null && bound.drive === null) return false;
+    return prefixAt(0);
+  }
+  for (
+    let offset = 0;
+    offset + dest.segments.length <= bound.segments.length;
+    offset++
+  ) {
+    if (prefixAt(offset)) return true;
+  }
+  return false;
 }
 
 /**
@@ -575,17 +714,13 @@ function setBinding(
     return;
   }
   const key = normalizePath(target, state.workdir);
-  // A write through an 8.3 short name (or onto a file bound through
-  // one) may land on a same-directory bound file: that binding is
-  // gone even though the spelled paths differ.
-  const keySegments = key.split("/");
+  // A write through an 8.3 short name, a root-relative or
+  // drive-relative spelling, or a relative path with no known
+  // WORKDIR may land on a bound file even though the spelled paths
+  // differ: that binding is gone.
   for (const [boundKey, bound] of [...state.fileKbs]) {
     if (boundKey === key) continue;
-    const boundSegments = boundKey.split("/");
-    if (
-      boundSegments.length === keySegments.length &&
-      keySegments.every((seg, i) => segmentMatches(seg, boundSegments[i] ?? ""))
-    ) {
+    if (writeMayHitBinding(key, boundKey)) {
       recordOverwritten(state, bound);
       state.fileKbs.delete(boundKey);
     }
@@ -624,17 +759,8 @@ function clearBindingsUnder(state: StageState, destRaw: string): void {
     return;
   }
   const dest = normalizePath(destRaw, state.workdir);
-  const destSegments = dest.split("/").filter((s) => s !== "");
   for (const [key, bound] of [...state.fileKbs]) {
-    const keySegments = key.split("/").filter((s) => s !== "");
-    if (
-      dest === "" ||
-      dest === "/" ||
-      (keySegments.length >= destSegments.length &&
-        destSegments.every((seg, i) =>
-          segmentMatches(seg, keySegments[i] ?? ""),
-        ))
-    ) {
+    if (destMayCoverBinding(dest, key)) {
       recordOverwritten(state, bound);
       state.fileKbs.delete(key);
     }
@@ -853,6 +979,7 @@ function processBitsTransfer(
   state: StageState,
   segment: string,
   writeUnproven: boolean,
+  pipelineValues?: string[] | null,
 ): boolean {
   const verb = segment.match(/\bstart-bitstransfer\b/i);
   if (!verb || verb.index === undefined) return false;
@@ -916,6 +1043,9 @@ function processBitsTransfer(
     else if (destination === null) destination = extra;
     else unparseable = true;
   }
+  if (source === null && pipelineValues && pipelineValues.length > 0) {
+    source = pipelineValues[0] ?? null;
+  }
   if (unparseable || destination === null || destination === "") {
     clearAllBindings(state);
     return true;
@@ -947,7 +1077,11 @@ function processBitsTransfer(
  * pipeline forms are all parsed; an unparseable form may rename any
  * bound file, so every binding is deleted.
  */
-function processRen(state: StageState, segment: string): boolean {
+function processRen(
+  state: StageState,
+  segment: string,
+  pipelineValues?: string[] | null,
+): boolean {
   const verb = segment.match(
     /(?:^|[\s({;=])(?:(?:[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)+\\)?)?(rename-item|rni|rename|ren)(?=\s|$)/i,
   );
@@ -965,8 +1099,20 @@ function processRen(state: StageState, segment: string): boolean {
   let source: string | null = sources[0] ?? null;
   let newName: string | null = args.named.get("newname") ?? null;
   const positional = [...args.positional];
-  if (source === null) source = positional.shift() ?? null;
-  if (newName === null) newName = positional.shift() ?? null;
+  if (
+    source === null &&
+    pipelineValues &&
+    pipelineValues.length > 0 &&
+    positional.length <= 1
+  ) {
+    // Pipeline form: the piped path is renamed to the one positional
+    // new name.
+    source = pipelineValues[0] ?? null;
+    if (newName === null) newName = positional.shift() ?? null;
+  } else {
+    if (source === null) source = positional.shift() ?? null;
+    if (newName === null) newName = positional.shift() ?? null;
+  }
   if (
     args.unknown ||
     sources.length > 1 ||
@@ -1012,11 +1158,13 @@ function processFileWrite(
   state: StageState,
   segment: string,
   writeUnproven = false,
+  pipelineValues?: string[] | null,
 ): boolean {
   const lower = segment.toLowerCase();
 
-  // Redirection writes the target file, whatever the producer was.
-  const redirect = segment.match(/(?:^|\s)>>?\s*["']?([^\s"';|&]+)/);
+  // Redirection writes the target file, whatever the producer was,
+  // including the numbered and all-streams forms (2>, *>>).
+  const redirect = segment.match(/(?:^|\s)(?:[0-9*])?>>?\s*["']?([^\s"';|&]+)/);
   const isEcho = ECHO_TOKEN.test(segment);
 
   // Echo narration writes nothing but its redirection target: a
@@ -1028,8 +1176,10 @@ function processFileWrite(
     return true;
   }
 
-  if (processBitsTransfer(state, segment, writeUnproven)) return true;
-  if (processRen(state, segment)) return true;
+  if (processBitsTransfer(state, segment, writeUnproven, pipelineValues)) {
+    return true;
+  }
+  if (processRen(state, segment, pipelineValues)) return true;
 
   // .NET WebClient download: DownloadFile(source, destination) is
   // the classic Windows idiom; the destination is the second
@@ -1258,10 +1408,24 @@ function processFileWrite(
       args.named.get("path") ?? args.named.get("literalpath"),
     ]);
     const positional = [...args.positional];
-    const sources =
-      namedSources.length > 0 ? namedSources : splitComma([positional.shift()]);
     let dest: string | null = args.named.get("destination") ?? null;
-    if (dest === null) dest = positional.shift() ?? null;
+    let sources: string[];
+    if (namedSources.length > 0) {
+      sources = namedSources;
+      if (dest === null) dest = positional.shift() ?? null;
+    } else if (
+      pipelineValues &&
+      pipelineValues.length > 0 &&
+      (dest !== null || positional.length <= 1)
+    ) {
+      // Pipeline form: piped paths are the sources; the one
+      // positional argument, when present, is the destination.
+      sources = [...pipelineValues];
+      if (dest === null) dest = positional.shift() ?? null;
+    } else {
+      sources = splitComma([positional.shift()]);
+      if (dest === null) dest = positional.shift() ?? null;
+    }
     const extraPositional = isDirCopyTool ? [] : positional;
     if (args.unknown || extraPositional.length > 0) {
       clearAllBindings(state);
@@ -1338,6 +1502,12 @@ function processFileWrite(
     const targets = [
       ...splitComma([args.named.get("path") ?? args.named.get("literalpath")]),
       ...args.positional.flatMap((t) => splitComma([t])),
+      // Pipeline form with no path argument deletes the piped paths.
+      ...(args.named.has("path") ||
+      args.named.has("literalpath") ||
+      args.positional.length > 0
+        ? []
+        : (pipelineValues ?? [])),
     ];
     if (args.unknown || targets.length === 0) {
       clearAllBindings(state);
@@ -1357,14 +1527,16 @@ function processFileWrite(
   }
 
   // Content-write verbs and their standard PowerShell aliases (sc,
-  // ac, clc, ni, si, cli, tee). Short aliases only count in command
-  // position, so a path component named sc or ac is not a verb.
+  // ac, clc, ni, si, cli, tee, epcsv). Export-Csv and Export-Clixml
+  // write their -Path file exactly like Out-File, including in
+  // pipeline form. Short aliases only count in command position, so
+  // a path component named sc or ac is not a verb.
   const contentVerb =
     segment.match(
-      /^\s*(?:[&.]\s*)?(?:(?:[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)+\\)?)?(sc|ac|clc|ni|si|cli|tee)(?=\s|$)/i,
+      /^\s*(?:[&.]\s*)?(?:(?:[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)+\\)?)?(sc|ac|clc|ni|si|cli|tee|epcsv)(?=\s|$)/i,
     ) ??
     segment.match(
-      /\b(set-content|add-content|clear-content|new-item|set-item|clear-item|out-file|tee-object)\b/i,
+      /\b(set-content|add-content|clear-content|new-item|set-item|clear-item|out-file|tee-object|export-csv|export-clixml)\b/i,
     );
   if (contentVerb?.[1]) {
     const verbName = contentVerb[1].toLowerCase();
@@ -1388,8 +1560,20 @@ function processFileWrite(
         "width",
         "inputobject",
         "delimiter",
+        "quotefields",
+        "usequotes",
+        "depth",
       ],
-      ["force", "passthru", "append", "nonewline", "notypeinformation"],
+      [
+        "force",
+        "passthru",
+        "append",
+        "nonewline",
+        "notypeinformation",
+        "noclobber",
+        "useculture",
+        "includetypeinformation",
+      ],
     );
     if (args.unknown) {
       clearAllBindings(state);
@@ -1429,6 +1613,15 @@ function processFileWrite(
   return false;
 }
 
+/** A PowerShell variable value derivable from a literal assignment. */
+type PsHashValue = string | boolean | string[] | { scriptblock: string };
+type PsVar =
+  | { kind: "hash"; entries: Map<string, PsHashValue> }
+  | { kind: "array"; items: string[] }
+  | { kind: "string"; value: string }
+  | { kind: "scriptblock"; body: string }
+  | { kind: "unknown" };
+
 interface SegmentContext {
   /** Install failure would not fail the RUN, or install is conditional. */
   installUnproven: boolean;
@@ -1445,6 +1638,21 @@ interface SegmentContext {
   shell?: "cmd" | "powershell" | "other";
   /** Nesting depth of decoded -EncodedCommand payloads. */
   encodedDepth?: number;
+  /**
+   * PowerShell variables assigned literal values earlier in the same
+   * process (one RUN chain, one -Command string, one heredoc body),
+   * keyed by lower-cased name. A nested powershell process starts
+   * with a fresh map: variables do not cross that boundary.
+   */
+  psVars?: Map<string, PsVar>;
+  /** Functions defined earlier in the same process, by lower name. */
+  psFunctions?: Map<string, string>;
+  /**
+   * Literal values piped into this segment, when the previous
+   * pipeline segment named them (a quoted path, an array literal, a
+   * Get-Item path); null when piped input cannot be derived.
+   */
+  pipelineValues?: string[] | null;
 }
 
 const PROVEN: SegmentContext = {
@@ -1466,6 +1674,8 @@ function processChain(
   inherited: SegmentContext,
 ): void {
   const { segments, ops } = splitCommandsWithOps(body);
+  const psVars = inherited.psVars ?? new Map<string, PsVar>();
+  const psFunctions = inherited.psFunctions ?? new Map<string, string>();
   segments.forEach((segment, idx) => {
     let orFallback = false;
     let separatorMask = false;
@@ -1496,6 +1706,12 @@ function processChain(
       heredoc: inherited.heredoc,
       shell: inherited.shell,
       encodedDepth: inherited.encodedDepth,
+      psVars,
+      psFunctions,
+      pipelineValues:
+        idx > 0 && ops[idx - 1] === "|"
+          ? pipelineLiteralValues(segments[idx - 1] ?? "", psVars)
+          : undefined,
     });
   });
 }
@@ -1577,20 +1793,692 @@ function decodeEncodedCommand(payload: string | null): string | null {
 
 /**
  * Join quoted string concatenation ('wu' + 'sa.exe') into one
- * literal, repeatedly, so a verb or payload built by concatenation
- * is analyzed as the command it actually runs.
+ * literal, repeatedly, so a verb, path or payload built by
+ * concatenation is analyzed as the command it actually runs. A
+ * parenthesized, subexpression or array literal argument
+ * (('C:\app\upd' + 'ate.msu'), @('a','b')) unwraps to the literal
+ * itself, so it lands in the same path position as a plain string.
  */
 function normalizeStringConcat(segment: string): string {
   let out = segment;
   for (let i = 0; i < 10; i++) {
-    const joined = out.replace(
+    // Escaped double quotes inside a -Command string join the same
+    // way: & (\"wu\" + \"sa.exe\") runs wusa.exe.
+    let joined = out.replace(
+      /\\"([^"]*?)\\"\s*\+\s*\\"([^"]*?)\\"/g,
+      (_whole, a: string, b: string) => `'${a}${b}'`,
+    );
+    joined = joined.replace(
       /(['"])([^'"]*)\1\s*\+\s*(['"])([^'"]*)\3/g,
       (_whole, _q1: string, a: string, _q2: string, b: string) => `'${a}${b}'`,
+    );
+    joined = joined.replace(
+      /@\(\s*((?:['"][^'"]*['"]\s*,?\s*)+)\)/g,
+      (_whole, inner: string) =>
+        [...inner.matchAll(/['"]([^'"]*)['"]/g)]
+          .map((m) => `'${m[1] ?? ""}'`)
+          .join(","),
+    );
+    joined = joined.replace(
+      /\$\(\s*(['"])([^'"]*)\1\s*\)/g,
+      (_whole, _q: string, a: string) => `'${a}'`,
+    );
+    // A parenthesized literal argument unwraps, but a method-call
+    // argument (FromBase64String('...')) keeps its parentheses.
+    joined = joined.replace(
+      /\(\s*(['"])([^'"]*)\1\s*\)/g,
+      (whole, _q: string, a: string, offset: number, text: string) =>
+        /[A-Za-z0-9_\])]/.test(text[offset - 1] ?? "") ? whole : `'${a}'`,
     );
     if (joined === out) break;
     out = joined;
   }
   return out;
+}
+
+/** Verbs that can change the patch state, full names and aliases. */
+const KNOWN_PATCH_VERB =
+  /\b(remove-item|copy-item|move-item|rename-item|set-content|add-content|clear-content|new-item|set-item|clear-item|out-file|tee-object|export-csv|export-clixml|start-bitstransfer|invoke-webrequest|invoke-restmethod|expand-archive|invoke-command|invoke-expression|add-windowspackage|remove-windowspackage|install-windowsupdate|uninstall-windowsupdate|start-process|foreach-object|wusa|dism|bitsadmin|certutil|aria2c|ri|rd|rm|cpi|mi|rni|sc|ac|clc|ni|si|cli|tee|epcsv|iwr|irm|icm|iex|saps|del|erase|rmdir|ren|rename|copy|move|cp|mv|xcopy|robocopy|curl|wget|expand)\b/i;
+
+/** Split on top-level separators, respecting quotes and nesting. */
+function splitTopLevel(text: string, separators: string): string[] {
+  const parts: string[] = [];
+  let current = "";
+  let quote: string | null = null;
+  let depth = 0;
+  for (const ch of text) {
+    if (quote) {
+      current += ch;
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === "{" || ch === "(" || ch === "[") depth += 1;
+    if (ch === "}" || ch === ")" || ch === "]") {
+      depth = Math.max(0, depth - 1);
+    }
+    if (depth === 0 && separators.includes(ch)) {
+      parts.push(current);
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  parts.push(current);
+  return parts.map((part) => part.trim()).filter((part) => part !== "");
+}
+
+/** Extract a balanced {...} block starting at openIndex. */
+function extractBraced(
+  text: string,
+  openIndex: number,
+): { body: string; end: number } | null {
+  let depth = 0;
+  let quote: string | null = null;
+  for (let i = openIndex; i < text.length; i++) {
+    const ch = text[i] ?? "";
+    if (quote) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "{") depth += 1;
+    if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        return { body: text.slice(openIndex + 1, i), end: i };
+      }
+    }
+  }
+  return null;
+}
+
+/** Top-level scriptblocks in a segment (not @{...} or ${...}). */
+function bracedBlocks(
+  text: string,
+): Array<{ body: string; start: number; end: number }> {
+  const blocks: Array<{ body: string; start: number; end: number }> = [];
+  let quote: string | null = null;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i] ?? "";
+    if (quote) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch !== "{") continue;
+    const before = text[i - 1] ?? "";
+    if (before === "@" || before === "$") continue;
+    const block = extractBraced(text, i);
+    if (!block) break;
+    blocks.push({ body: block.body, start: i, end: block.end });
+    i = block.end;
+  }
+  return blocks;
+}
+
+/** A whole-text quoted or bare literal string, or null. */
+function literalString(text: string): string | null {
+  const trimmed = text.trim();
+  const quoted = trimmed.match(/^(['"])([\s\S]*)\1$/);
+  if (quoted) return quoted[2] ?? "";
+  if (/^[^\s$@{}()[\];|&]+$/.test(trimmed)) return trimmed;
+  return null;
+}
+
+/** Literal string items of an array/comma literal, or null. */
+function literalItems(
+  text: string,
+  psVars: Map<string, PsVar>,
+): string[] | null {
+  let inner = text.trim();
+  const arrayWrap = inner.match(/^@\(([\s\S]*)\)$/);
+  if (arrayWrap) inner = arrayWrap[1] ?? "";
+  if (inner.trim() === "") return [];
+  const items: string[] = [];
+  for (const part of splitTopLevel(inner, ",")) {
+    const literal = literalString(part);
+    if (literal !== null) {
+      items.push(literal);
+      continue;
+    }
+    const varRef = part.match(/^\$([A-Za-z_][A-Za-z0-9_]*)$/);
+    const known = varRef?.[1] ? psVars.get(varRef[1].toLowerCase()) : undefined;
+    if (known?.kind === "string") items.push(known.value);
+    else if (known?.kind === "array") items.push(...known.items);
+    else return null;
+  }
+  return items;
+}
+
+/** Parse a hashtable literal value; null when not derivable. */
+function hashValue(
+  text: string,
+  psVars: Map<string, PsVar>,
+): PsHashValue | null {
+  const trimmed = text.trim();
+  if (/^\$true$/i.test(trimmed)) return true;
+  if (/^\$false$/i.test(trimmed)) return false;
+  if (trimmed.startsWith("{")) {
+    const block = extractBraced(trimmed, 0);
+    if (block && trimmed.slice(block.end + 1).trim() === "") {
+      return { scriptblock: block.body };
+    }
+    return null;
+  }
+  const items = literalItems(trimmed, psVars);
+  if (items !== null) {
+    return items.length === 1 ? (items[0] ?? "") : items;
+  }
+  const varRef = trimmed.match(/^\$([A-Za-z_][A-Za-z0-9_]*)$/);
+  const known = varRef?.[1] ? psVars.get(varRef[1].toLowerCase()) : undefined;
+  if (known?.kind === "string") return known.value;
+  if (known?.kind === "array") return [...known.items];
+  if (known?.kind === "scriptblock") return { scriptblock: known.body };
+  return null;
+}
+
+/** Parse a @{...} hashtable literal into a splat variable. */
+function parseHashLiteral(
+  text: string,
+  psVars: Map<string, PsVar>,
+): PsVar | null {
+  const match = text.trim().match(/^(?:\[ordered\]\s*)?@\{([\s\S]*)\}$/i);
+  if (!match) return null;
+  const entries = new Map<string, PsHashValue>();
+  for (const part of splitTopLevel(match[1] ?? "", ";\n")) {
+    const entry = part.match(
+      /^(?:(['"])([^'"]+)\1|([A-Za-z_][A-Za-z0-9_-]*))\s*=\s*([\s\S]*)$/,
+    );
+    if (!entry) return { kind: "unknown" };
+    const key = entry[2] ?? entry[3] ?? "";
+    const value = hashValue(entry[4] ?? "", psVars);
+    if (value === null) return { kind: "unknown" };
+    for (const existing of [...entries.keys()]) {
+      if (existing.toLowerCase() === key.toLowerCase()) {
+        entries.delete(existing);
+      }
+    }
+    entries.set(key, value);
+  }
+  return { kind: "hash", entries };
+}
+
+/** Classify an assignment right-hand side as a literal variable. */
+function literalVar(text: string, psVars: Map<string, PsVar>): PsVar | null {
+  const trimmed = text.trim();
+  const hash = parseHashLiteral(trimmed, psVars);
+  if (hash) return hash;
+  if (trimmed.startsWith("{")) {
+    const block = extractBraced(trimmed, 0);
+    if (block && trimmed.slice(block.end + 1).trim() === "") {
+      return { kind: "scriptblock", body: block.body };
+    }
+    return null;
+  }
+  const varRef = trimmed.match(/^\$([A-Za-z_][A-Za-z0-9_]*)$/);
+  if (varRef?.[1]) {
+    const known = psVars.get(varRef[1].toLowerCase());
+    return known ? { ...known } : { kind: "unknown" };
+  }
+  const items = literalItems(trimmed, psVars);
+  if (items !== null) {
+    // A single quoted/bare literal is a string; a comma or @() form
+    // is an array even with one item.
+    if (
+      items.length === 1 &&
+      !trimmed.startsWith("@(") &&
+      !trimmed.includes(",")
+    ) {
+      return { kind: "string", value: items[0] ?? "" };
+    }
+    return { kind: "array", items };
+  }
+  if (
+    /^\$(true|false|null)$/i.test(trimmed) ||
+    /^-?\d+(\.\d+)?$/.test(trimmed)
+  ) {
+    return { kind: "string", value: trimmed.replace(/^\$/, "") };
+  }
+  return null;
+}
+
+/**
+ * Record a PowerShell assignment ($p = @{...}, $a = @(...),
+ * $p.Path = '...', $a += '...', $p.Add('Path','...')) in the
+ * process variable map, so a later splat (@p) or scriptblock
+ * invocation in the same process can be analyzed as the command
+ * that actually runs. Returns the right-hand side when it is not a
+ * literal, because that command still executes; null when the
+ * segment was fully handled as an assignment, and undefined when
+ * the segment is not an assignment at all.
+ */
+function recordPsAssignment(
+  segment: string,
+  psVars: Map<string, PsVar>,
+): string | null | undefined {
+  const method = segment.match(
+    /^\s*\$([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*(add|remove|clear)\s*\(([\s\S]*)\)\s*$/i,
+  );
+  if (method?.[1] && method[2]) {
+    const name = method[1].toLowerCase();
+    const verb = method[2].toLowerCase();
+    const args = splitTopLevel(method[3] ?? "", ",").map((arg) =>
+      literalString(arg),
+    );
+    const known = psVars.get(name);
+    if (verb === "clear" && known?.kind === "hash") known.entries.clear();
+    else if (verb === "clear" && known?.kind === "array") known.items = [];
+    else if (
+      verb === "add" &&
+      known?.kind === "hash" &&
+      args.length === 2 &&
+      args[0] != null &&
+      args[1] != null
+    ) {
+      known.entries.set(args[0], args[1]);
+    } else if (
+      verb === "add" &&
+      known?.kind === "array" &&
+      args.length === 1 &&
+      args[0] != null
+    ) {
+      known.items.push(args[0]);
+    } else if (
+      verb === "remove" &&
+      known?.kind === "hash" &&
+      args.length === 1 &&
+      args[0] != null
+    ) {
+      for (const key of [...known.entries.keys()]) {
+        if (key.toLowerCase() === (args[0] ?? "").toLowerCase()) {
+          known.entries.delete(key);
+        }
+      }
+    } else {
+      psVars.set(name, { kind: "unknown" });
+    }
+    return null;
+  }
+  const member = segment.match(
+    /^\s*\$([A-Za-z_][A-Za-z0-9_]*)\s*(?:\.\s*([A-Za-z_][A-Za-z0-9_-]*)|\[\s*(?:(['"])([^'"]+)\3|(\d+))\s*\])\s*(\+?=)\s*([\s\S]*)$/,
+  );
+  if (member?.[1]) {
+    const name = member[1].toLowerCase();
+    const key = member[2] ?? member[4] ?? null;
+    const index = member[5] !== undefined ? Number(member[5]) : null;
+    const value = hashValue(member[7] ?? "", psVars);
+    const known = psVars.get(name);
+    if (value !== null && member[6] === "=") {
+      if (known?.kind === "hash" && key !== null) {
+        for (const existing of [...known.entries.keys()]) {
+          if (existing.toLowerCase() === key.toLowerCase()) {
+            known.entries.delete(existing);
+          }
+        }
+        known.entries.set(key, value);
+        return null;
+      }
+      if (
+        known?.kind === "array" &&
+        index !== null &&
+        typeof value === "string"
+      ) {
+        known.items[index] = value;
+        return null;
+      }
+    }
+    psVars.set(name, { kind: "unknown" });
+    return value === null ? (member[7] ?? "") : null;
+  }
+  const plain = segment.match(
+    /^\s*(?:\[[A-Za-z][A-Za-z0-9_.]*\]\s*)?\$([A-Za-z_][A-Za-z0-9_]*)\s*(\+?=)\s*([\s\S]*)$/,
+  );
+  if (!plain?.[1] || /^(null|true|false|_|args|psitem)$/i.test(plain[1])) {
+    return undefined;
+  }
+  const name = plain[1].toLowerCase();
+  const rhs = plain[3] ?? "";
+  const literal = literalVar(rhs, psVars);
+  if (plain[2] === "+=") {
+    const known = psVars.get(name);
+    if (known?.kind === "array" && literal?.kind === "array") {
+      known.items.push(...literal.items);
+    } else if (known?.kind === "array" && literal?.kind === "string") {
+      known.items.push(literal.value);
+    } else if (known?.kind === "hash" && literal?.kind === "hash") {
+      for (const [key, value] of literal.entries) {
+        known.entries.set(key, value);
+      }
+    } else if (known?.kind === "string" && literal?.kind === "string") {
+      known.value += literal.value;
+    } else {
+      psVars.set(name, { kind: "unknown" });
+    }
+    return literal === null ? rhs : null;
+  }
+  if (literal === null) {
+    psVars.set(name, { kind: "unknown" });
+    return rhs;
+  }
+  psVars.set(name, literal);
+  return null;
+}
+
+/**
+ * Expand PowerShell splatting (@p hashtable, @a array) from literal
+ * assignments earlier in the same process, so ri @p, sc @p and
+ * wusa.exe @a are analyzed as the named/positional command that
+ * actually runs. A splat that cannot be resolved in a command that
+ * touches the patch state is opaque and blocks a safe verdict; a
+ * splat on a benign verb (Write-Host @p) is left alone.
+ */
+function expandSplats(
+  segment: string,
+  psVars: Map<string, PsVar>,
+): { text: string; opaque: boolean } {
+  const quote = (value: string): string =>
+    "'" + value.replace(/'/g, "''") + "'";
+  let out = "";
+  let opaque = false;
+  let quoteChar: string | null = null;
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i] ?? "";
+    if (quoteChar) {
+      out += ch;
+      if (ch === quoteChar) quoteChar = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quoteChar = ch;
+      out += ch;
+      continue;
+    }
+    const splat =
+      ch === "@" && (i === 0 || /[\s({;|&]/.test(segment[i - 1] ?? ""))
+        ? segment.slice(i).match(/^@([A-Za-z_][A-Za-z0-9_]*)(?![A-Za-z0-9_.[])/)
+        : null;
+    if (!splat?.[1]) {
+      out += ch;
+      continue;
+    }
+    const known = psVars.get(splat[1].toLowerCase());
+    if (known?.kind === "hash") {
+      const parts: string[] = [];
+      for (const [key, value] of known.entries) {
+        if (value === true) parts.push("-" + key);
+        else if (value === false) parts.push("-" + key + ":$false");
+        else if (typeof value === "string") {
+          parts.push("-" + key + " " + quote(value));
+        } else if (Array.isArray(value)) {
+          parts.push("-" + key + " " + value.map(quote).join(","));
+        } else {
+          parts.push("-" + key + " {" + value.scriptblock + "}");
+        }
+      }
+      out += parts.join(" ");
+    } else if (known?.kind === "array") {
+      out += known.items.map(quote).join(" ");
+    } else if (known?.kind === "string") {
+      out += quote(known.value);
+    } else {
+      const touchesPatch =
+        /\/uninstall\b|\/kb:|\.(msu|cab)\b|\bKB\d{7}\b/i.test(segment);
+      if (KNOWN_PATCH_VERB.test(segment) || touchesPatch) opaque = true;
+      out += splat[0];
+    }
+    i += splat[0].length - 1;
+  }
+  return { text: out, opaque };
+}
+
+/**
+ * Literal values a pipeline segment feeds to the next segment: a
+ * quoted path, an array/comma literal, an echo of a literal, a
+ * Get-Item/Get-ChildItem path, or a known variable. Anything else
+ * is null: the piped input cannot be derived.
+ */
+function pipelineLiteralValues(
+  segmentRaw: string,
+  psVars: Map<string, PsVar>,
+): string[] | null {
+  let segment = normalizeStringConcat(segmentRaw.trim());
+  const assignment = segment.match(
+    /^\s*\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([\s\S]*)$/,
+  );
+  if (assignment?.[1]) {
+    const known = psVars.get(assignment[1].toLowerCase());
+    if (known?.kind === "array") return [...known.items];
+    if (known?.kind === "string") return [known.value];
+    segment = (assignment[2] ?? "").trim();
+  }
+  const varRef = segment.match(/^\$([A-Za-z_][A-Za-z0-9_]*)$/);
+  if (varRef?.[1]) {
+    const known = psVars.get(varRef[1].toLowerCase());
+    if (known?.kind === "array") return [...known.items];
+    if (known?.kind === "string") return [known.value];
+    return null;
+  }
+  const items = literalItems(segment, psVars);
+  if (items !== null && /^['"@]/.test(segment)) return items;
+  const echo = segment.match(
+    /^\s*(?:echo|write-output|write-host|printf)\b\s*([\s\S]*)$/i,
+  );
+  if (echo?.[1] !== undefined) {
+    const arg = echo[1].split(/\s>>?\s/)[0]?.trim() ?? "";
+    const literal = literalString(arg);
+    if (literal !== null) return [literal];
+    const tokens = tokenize(arg);
+    return tokens.length > 0 ? [tokens.join(" ")] : null;
+  }
+  const getItem = segment.match(
+    /^\s*(?:[&.]\s*)?(get-item|get-childitem|gi|gci|ls|dir)\b([\s\S]*)$/i,
+  );
+  if (getItem?.[2] !== undefined) {
+    const tokens = tokenize(getItem[2]);
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i] ?? "";
+      const flag = token.match(/^-(path|literalpath)(?:[:=]([\s\S]*))?$/i);
+      if (flag) {
+        const value = flag[2] || tokens[i + 1];
+        return value && !/[*?]/.test(value) ? [value] : null;
+      }
+      if (!token.startsWith("-")) {
+        return /[*?]/.test(token) ? null : [token];
+      }
+    }
+    return null;
+  }
+  return null;
+}
+
+/**
+ * Analyze a literal scriptblock invocation as the commands it runs:
+ * Invoke-Command/icm/Start-Job -ScriptBlock { ... }, a pipeline
+ * ForEach-Object { ... } (with $_ bound to the piped literals when
+ * they are known), foreach ($f in ...) { ... }, the call operator
+ * & { ... } / & $sb, a function defined earlier in the process, and
+ * any other literal block carrying a patch-state verb. An
+ * invocation whose scriptblock cannot be derived is opaque.
+ * Returns true when the segment was handled here.
+ */
+function processScriptBlocks(
+  state: StageState,
+  segment: string,
+  ctx: SegmentContext,
+): boolean {
+  const psVars = ctx.psVars ?? new Map<string, PsVar>();
+  const runBody = (body: string, values?: string[] | null): void => {
+    const usesItem = /\$(_|psitem)\b/i.test(body);
+    if (usesItem && values && values.length > 0) {
+      for (const value of values) {
+        const quoted = "'" + value.replace(/'/g, "''") + "'";
+        const substituted = body
+          .replace(/\$(_|psitem)\.(fullname|path)\b/gi, quoted)
+          .replace(/\$(_|psitem)\b/gi, quoted);
+        processChain(state, substituted, { ...ctx, pipelineValues: undefined });
+      }
+      return;
+    }
+    if (body.trim() !== "") {
+      processChain(state, body, { ...ctx, pipelineValues: undefined });
+    }
+  };
+
+  const foreachLoop = segment.match(/^\s*foreach\s*\(/i);
+  if (foreachLoop) {
+    const open = segment.indexOf("(", foreachLoop[0].length - 1);
+    let depth = 0;
+    let close = -1;
+    let quoteChar: string | null = null;
+    for (let i = open; i < segment.length; i++) {
+      const ch = segment[i] ?? "";
+      if (quoteChar) {
+        if (ch === quoteChar) quoteChar = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'") quoteChar = ch;
+      else if (ch === "(") depth += 1;
+      else if (ch === ")") {
+        depth -= 1;
+        if (depth === 0) {
+          close = i;
+          break;
+        }
+      }
+    }
+    const header = close > open ? segment.slice(open + 1, close) : "";
+    const loopVar = header.match(
+      /^\s*\$([A-Za-z_][A-Za-z0-9_]*)\s+in\s+([\s\S]*)$/i,
+    );
+    const blocks = bracedBlocks(segment.slice(close + 1));
+    if (loopVar?.[1] && blocks.length > 0) {
+      const collection = (loopVar[2] ?? "").trim();
+      const varRef = collection.match(/^\$([A-Za-z_][A-Za-z0-9_]*)$/);
+      const known = varRef?.[1]
+        ? psVars.get(varRef[1].toLowerCase())
+        : undefined;
+      const values =
+        known?.kind === "array"
+          ? known.items
+          : known?.kind === "string"
+            ? [known.value]
+            : literalItems(collection, psVars);
+      const name = loopVar[1].replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      for (const block of blocks) {
+        if (values && values.length > 0) {
+          for (const value of values) {
+            const substituted = block.body.replace(
+              new RegExp("\\$" + name + "\\b(?!\\s*[.\\[])", "gi"),
+              "'" + value.replace(/'/g, "''") + "'",
+            );
+            processChain(state, substituted, {
+              ...ctx,
+              pipelineValues: undefined,
+            });
+          }
+        } else {
+          runBody(block.body, null);
+        }
+      }
+      return true;
+    }
+  }
+
+  const invokeVerb = segment.match(
+    /(?:^|[\s({;|&=])(invoke-command|icm|start-job)\b/i,
+  );
+  if (invokeVerb) {
+    const blocks = bracedBlocks(segment);
+    if (blocks.length > 0) {
+      for (const block of blocks) runBody(block.body, null);
+      return true;
+    }
+    const varRef = segment.match(/\$([A-Za-z_][A-Za-z0-9_]*)/);
+    const known = varRef?.[1] ? psVars.get(varRef[1].toLowerCase()) : undefined;
+    if (known?.kind === "scriptblock") {
+      runBody(known.body, null);
+    } else {
+      markOpaque(state);
+    }
+    return true;
+  }
+
+  const forEachVerb = segment.match(
+    /^\s*(?:[&.]\s*)?(foreach-object|%)(?=\s|$)/i,
+  );
+  if (forEachVerb) {
+    const blocks = bracedBlocks(segment);
+    if (blocks.length > 0) {
+      for (const block of blocks) runBody(block.body, ctx.pipelineValues);
+      return true;
+    }
+    const varRef = segment.match(/\$([A-Za-z_][A-Za-z0-9_]*)/);
+    const known = varRef?.[1] ? psVars.get(varRef[1].toLowerCase()) : undefined;
+    if (known?.kind === "scriptblock") {
+      runBody(known.body, ctx.pipelineValues);
+    } else if (KNOWN_PATCH_VERB.test(segment) || ctx.pipelineValues) {
+      markOpaque(state);
+    } else {
+      return false;
+    }
+    return true;
+  }
+
+  const callOperator = segment.match(/^\s*[&.]\s*(\{|\$[A-Za-z_])/);
+  if (callOperator) {
+    const blocks = bracedBlocks(segment);
+    if (callOperator[1] === "{" && blocks.length > 0) {
+      runBody(blocks[0]?.body ?? "", ctx.pipelineValues);
+      return true;
+    }
+    const varRef = segment.match(
+      /^\s*[&.]\s*\$([A-Za-z_][A-Za-z0-9_]*)([\s\S]*)$/,
+    );
+    if (varRef?.[1]) {
+      const known = psVars.get(varRef[1].toLowerCase());
+      if (known?.kind === "scriptblock") {
+        runBody(known.body, ctx.pipelineValues);
+      } else if (known?.kind === "string") {
+        processSegment(state, known.value + (varRef[2] ?? ""), {
+          ...ctx,
+          encodedDepth: (ctx.encodedDepth ?? 0) + 1,
+        });
+      } else {
+        markOpaque(state);
+      }
+      return true;
+    }
+  }
+
+  const firstToken = segment.trim().split(/\s+/)[0]?.toLowerCase() ?? "";
+  const functionBody = ctx.psFunctions?.get(firstToken);
+  if (functionBody !== undefined) {
+    runBody(functionBody, ctx.pipelineValues);
+    return true;
+  }
+
+  // Any other literal block carrying a patch-state verb (an if/try
+  // block, a -Process block) runs those commands; analyze them.
+  const blocks = bracedBlocks(segment);
+  const patchBlocks = blocks.filter((block) =>
+    KNOWN_PATCH_VERB.test(block.body),
+  );
+  if (patchBlocks.length > 0) {
+    for (const block of patchBlocks) runBody(block.body, ctx.pipelineValues);
+    return true;
+  }
+  return false;
 }
 
 /** Strict base64 decode to printable ASCII text, or null. */
@@ -1747,6 +2635,7 @@ function processSegment(
   // substitution already applied to the instruction.
   const shell = ctx.shell ?? (state.shellPowershell ? "powershell" : "cmd");
   segment = expandShellVars(state, segment, shell);
+  segment = normalizeStringConcat(segment);
 
   // Unwrap powershell/cmd wrappers so inner commands keep their order.
   const wrapper = segment.match(
@@ -1767,6 +2656,9 @@ function processSegment(
     processChain(state, body, {
       ...ctx,
       shell: wrapper || bareWrapper ? "powershell" : "cmd",
+      psVars: undefined,
+      psFunctions: undefined,
+      pipelineValues: undefined,
     });
     return;
   }
@@ -1793,15 +2685,20 @@ function processSegment(
     for (const match of segment.matchAll(global)) {
       const at = match.index ?? 0;
       let quote: string | null = null;
+      let depth = 0;
       for (let i = 0; i < at; i++) {
         const ch = segment[i] ?? "";
         if (quote) {
           if (ch === quote) quote = null;
         } else if (ch === '"' || ch === "'") {
           quote = ch;
+        } else if (ch === "{" || ch === "(" || ch === "[") {
+          depth += 1;
+        } else if (ch === "}" || ch === ")" || ch === "]") {
+          depth = Math.max(0, depth - 1);
         }
       }
-      if (quote === null) return at;
+      if (quote === null && depth === 0) return at;
     }
     return -1;
   };
@@ -1809,7 +2706,7 @@ function processSegment(
   if (echoAt >= 0) {
     const beforeEcho = segment.slice(0, echoAt).trim();
     if (beforeEcho === "") {
-      processFileWrite(state, segment, ctx.writeUnproven);
+      processFileWrite(state, segment, ctx.writeUnproven, ctx.pipelineValues);
       return;
     }
     segment = beforeEcho;
@@ -1827,11 +2724,56 @@ function processSegment(
   );
   segment = segment.replace(/^\s*(['"])([A-Za-z0-9_.\\/:~-]+)\1(?=\s)/, "$2");
 
+  segment = segment.replace(
+    /^(\s*[&.]\s*)(['"])([A-Za-z0-9_.\\/:~-]+)\2(?=\s|$)/,
+    "$1$3",
+  );
+
+  // PowerShell literal assignments and function definitions in this
+  // process are recorded so a later splat (@p), scriptblock
+  // invocation or function call is analyzed as the command that
+  // actually runs. An assignment whose right-hand side is a command
+  // still executes that command.
+  const psVars = ctx.psVars ?? new Map<string, PsVar>();
+  const psFunctions = ctx.psFunctions ?? new Map<string, string>();
+  ctx = { ...ctx, psVars, psFunctions };
+  const functionDef = segment.match(
+    /^\s*function\s+([A-Za-z][A-Za-z0-9_-]*)\s*(?:\([^)]*\))?\s*\{/i,
+  );
+  if (functionDef?.[1]) {
+    const blocks = bracedBlocks(segment);
+    if (blocks.length > 0) {
+      psFunctions.set(functionDef[1].toLowerCase(), blocks[0]?.body ?? "");
+      return;
+    }
+  }
+  const assignment = recordPsAssignment(segment, psVars);
+  if (assignment === null) return;
+  if (assignment !== undefined) {
+    if ((ctx.encodedDepth ?? 0) >= 10) {
+      markOpaque(state);
+      return;
+    }
+    processSegment(state, assignment, {
+      ...ctx,
+      encodedDepth: (ctx.encodedDepth ?? 0) + 1,
+      pipelineValues: undefined,
+    });
+    return;
+  }
+  const splat = expandSplats(segment, psVars);
+  if (splat.opaque) {
+    markOpaque(state);
+    return;
+  }
+  segment = splat.text;
+
   // Base64 payloads reaching execution and Invoke-Expression are
   // decoded/analyzed or block a safe verdict; they never pass
   // silently as an unexamined command.
   if (processBase64Payloads(state, segment, ctx)) return;
   if (processInvokeExpression(state, segment, ctx)) return;
+  if (processScriptBlocks(state, segment, ctx)) return;
 
   // A command invoked through a variable, a parenthesized
   // expression that did not resolve to a literal verb, or a
@@ -1848,7 +2790,9 @@ function processSegment(
   );
   if (
     variableCommand ||
-    (/^\s*\([\s\S]*?\)\s+(?:\/|[^\s]*\.(?:msu|cab)\b)/i.test(segment) &&
+    (/^\s*(?:[&.]\s*)?\([\s\S]*?\)\s+(?:\/|[^\s]*\.(?:msu|cab)\b)/i.test(
+      segment,
+    ) &&
       touchesPatch) ||
     ((/-join\b/i.test(segment) || /\{\d+\}[^'"]*['"]\s*-f\s/i.test(segment)) &&
       touchesPatch)
@@ -1876,6 +2820,9 @@ function processSegment(
           ...ctx,
           shell: "powershell",
           encodedDepth: (ctx.encodedDepth ?? 0) + 1,
+          psVars: undefined,
+          psFunctions: undefined,
+          pipelineValues: undefined,
         });
       }
     }
@@ -1890,7 +2837,9 @@ function processSegment(
     }
   }
 
-  if (processFileWrite(state, segment, ctx.writeUnproven)) return;
+  if (processFileWrite(state, segment, ctx.writeUnproven, ctx.pipelineValues)) {
+    return;
+  }
 
   if (UNINSTALL_TOKEN.test(segment)) {
     const explicit = [...segment.matchAll(/\bKB(\d{7})\b/gi)].map(
@@ -2167,6 +3116,10 @@ function processRunHeredocs(
       state.stage.heredocUnproven = true;
       clearAllBindings(state);
     }
+    // One heredoc body is one process: literal assignments and
+    // function definitions carry across its lines.
+    const psVars = new Map<string, PsVar>();
+    const psFunctions = new Map<string, string>();
     for (const rawLine of heredoc.body) {
       const line = rawLine.trim();
       if (line === "") continue;
@@ -2178,6 +3131,8 @@ function processRunHeredocs(
         writeUnproven: false,
         heredoc: true,
         shell,
+        psVars,
+        psFunctions,
       });
     }
   }
