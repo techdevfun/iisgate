@@ -2124,3 +2124,112 @@ test("prefix variables and builder return values derive or block safe", () => {
     );
   }
 });
+
+test("args index, interpolation and builder aliases derive or block safe", () => {
+  const sc =
+    "FROM mcr.microsoft.com/windows/servercore/iis:windowsservercore-ltsc2022\n";
+  const bound = "COPY KB5137287.msu C:\\app\\update.msu\n";
+  const install = "RUN wusa.exe C:\\app\\update.msu /quiet\n";
+  const ps = (inner) => `RUN powershell -Command "${inner}"\n`;
+  for (const run of [
+    // An indexed or sliced $args binds like the bare form.
+    ps("function zap { ri $args[0] }; zap C:\\app\\update.msu"),
+    ps("function zap { ri $args[-1] }; zap C:\\app\\update.msu"),
+    ps("function zap { ri $args[1] }; zap x C:\\app\\update.msu"),
+    ps("function zap { ri $args[0..0] }; zap C:\\app\\update.msu"),
+    ps("function zap { ri ($args[0] + '') }; zap C:\\app\\update.msu"),
+    ps('function zap { param($p) ri \\"$p\\update.msu\\" }; zap C:\\app'),
+    ps('function zap { ri \\"$args\\update.msu\\" }; zap C:\\app'),
+    // A prefix variable interpolates into a double-quoted
+    // string in every wrapper form, like the concat form.
+    ps('$a=$env:SystemDrive; ri \\"$a\\app\\update.msu\\"'),
+    "RUN powershell -Command '$a=$env:SystemDrive; ri \"$a\\app\\update.msu\"'\n",
+    'RUN ["powershell","-Command","$a=$env:SystemDrive; ri \\"$a\\\\app\\\\update.msu\\""]\n',
+    ps('$a=$env:SystemDrive; ri \\"${a}\\app\\update.msu\\"'),
+    ps('$a=$env:SystemDrive; ri \\"$($a)\\app\\update.msu\\"'),
+    ps('$a=$env:SystemDrive; [IO.File]::Delete(\\"$a\\app\\update.msu\\")'),
+    ps('$a=$env:SystemDrive; Copy-Item evil.msu \\"$a\\app\\update.msu\\"'),
+    ps('$script:a=$env:SystemDrive; ri \\"$script:a\\app\\update.msu\\"'),
+    ps("$script:a=$env:SystemDrive; ri ($script:a + '\\app\\update.msu')"),
+    ps("$a=$env:SystemDrive; ri ($variable:a + '\\app\\update.msu')"),
+    // Standard aliases of the location and path builders.
+    ps("ri ((gl).Path + '\\update.msu')"),
+    ps("ri ((pwd).Path + '\\update.msu')"),
+    "WORKDIR C:\\app\n" + ps("ri ((gl).Path + '\\update.msu')"),
+    "WORKDIR C:\\app\n" + ps("ri ((pwd).Path + '\\update.msu')"),
+    "WORKDIR C:\\app\n" + ps("$a=gl; ri ($a.Path + '\\update.msu')"),
+    "WORKDIR C:\\app\n" + ps("$a=pwd; ri ($a.Path + '\\update.msu')"),
+    ps("ri (rvpa 'C:\\app\\update.msu')"),
+    // Set-Location / cd moves the location later forms use.
+    "WORKDIR C:\\other\n" +
+      ps("Set-Location C:\\app; ri ((Get-Location).Path + '\\update.msu')"),
+    "WORKDIR C:\\other\n" + ps("cd C:\\app; ri ((gl).Path + '\\update.msu')"),
+    "WORKDIR C:\\other\n" + ps("cd C:\\app; ri update.msu"),
+    "WORKDIR C:\\other\n" +
+      ps("Push-Location C:\\app; ri ($PWD.Path + '\\update.msu')"),
+    // Get-Variable reads back however the variable was set,
+    // positional and alias forms included.
+    ps(
+      "Set-Variable a $env:SystemDrive; ri ((Get-Variable a).Value + '\\app\\update.msu')",
+    ),
+    ps("sv a $env:SystemDrive; ri ((gv a).Value + '\\app\\update.msu')"),
+    ps("set a $env:SystemDrive; ri ((gv a).Value + '\\app\\update.msu')"),
+    ps(
+      "New-Variable a $env:SystemDrive; ri ((Get-Variable a).Value + '\\app\\update.msu')",
+    ),
+    ps("nv a $env:SystemDrive; ri ((gv a).Value + '\\app\\update.msu')"),
+    ps(
+      "$a=$env:SystemDrive; ri ((Get-Variable a).Value + '\\app\\update.msu')",
+    ),
+    ps("$a=$env:SystemDrive; ri ((gv a).Value + '\\app\\update.msu')"),
+    ps(
+      "$a=$env:SystemDrive; ri ((Get-Variable a -ValueOnly) + '\\app\\update.msu')",
+    ),
+    ps(
+      "Set-Variable a 'C:'; ri ((Get-Variable a).Value + '\\app\\update.msu')",
+    ),
+    ps("ri ((Get-Variable zz).Value + '\\app\\update.msu')"),
+    ps(
+      "Set-Variable a (Get-Random); ri ((Get-Variable a).Value + '\\app\\update.msu')",
+    ),
+    // Get-Content over the env: drive returns the value itself.
+    ps("ri ((Get-Content env:SystemDrive) + '\\app\\update.msu')"),
+    ps("ri ((gc env:SystemDrive) + '\\app\\update.msu')"),
+    ps("ri ((cat env:SystemDrive) + '\\app\\update.msu')"),
+    ps("ri ((type env:SystemDrive) + '\\app\\update.msu')"),
+    ps("$a=Get-Content env:SystemDrive; ri ($a + '\\app\\update.msu')"),
+    ps("$a=gc env:SystemDrive; ri ($a + '\\app\\update.msu')"),
+    ps("ri ((Get-Content env:Whatever) + '\\app\\update.msu')"),
+    ps("ri ((Get-Content C:\\other\\file.txt) + '\\update.msu')"),
+  ]) {
+    const df = sc + bound + run + install;
+    assert.deepEqual(dockerfileKbInstalls(df), [], run);
+    assert.equal(judgeDockerfile(df).verdict, "AT-RISK", run);
+  }
+  // Controls: the same forms elsewhere keep the bound file
+  // proven.
+  for (const run of [
+    ps("function zap { ri $args[0] }; zap C:\\other\\x.msu"),
+    ps('$a=$env:SystemDrive; ri \\"$a\\other\\x.msu\\"'),
+    ps('$a=$env:SystemDrive; [IO.File]::Delete(\\"$a\\other\\x.msu\\")'),
+    "WORKDIR C:\\other\n" + ps("ri ((gl).Path + '\\x.msu')"),
+    "WORKDIR C:\\other\n" + ps("ri ((pwd).Path + '\\x.msu')"),
+    ps("ri (rvpa 'C:\\other\\x.msu')"),
+    "WORKDIR C:\\other\n" +
+      ps("Set-Location C:\\other; ri ((gl).Path + '\\x.msu')"),
+    "WORKDIR C:\\other\n" +
+      ps("Push-Location C:\\app; Pop-Location; ri ((gl).Path + '\\x.msu')"),
+    ps(
+      "Set-Variable a $env:SystemDrive; ri ((Get-Variable a).Value + '\\other\\x.msu')",
+    ),
+    ps("sv a $env:SystemDrive; ri ((gv a).Value + '\\other\\x.msu')"),
+    ps("ri ((Get-Content env:SystemDrive) + '\\other\\x.msu')"),
+    ps("ri ((gc env:SystemDrive) + '\\other\\x.msu')"),
+  ]) {
+    assert.deepEqual(
+      dockerfileKbInstalls(sc + bound + run + install),
+      ["KB5137287"],
+      run,
+    );
+  }
+});

@@ -1064,3 +1064,65 @@ test("prefix variable and builder return traps exit 1", () => {
     assert.equal(JSON.parse(r.stdout).overall, "PATCHED", name);
   }
 });
+
+test("args index, interpolation and builder alias traps exit 1", () => {
+  const sc =
+    "FROM mcr.microsoft.com/windows/servercore/iis:windowsservercore-ltsc2022\n";
+  const bound = "COPY KB5137287.msu C:\\app\\update.msu\n";
+  const install = "RUN wusa.exe C:\\app\\update.msu /quiet\n";
+  const ps = (inner) => `RUN powershell -Command "${inner}"\n`;
+  const cases = {
+    "args index": ps("function zap { ri $args[0] }; zap C:\\app\\update.msu"),
+    "interpolation shell": ps(
+      '$a=$env:SystemDrive; ri \\"$a\\app\\update.msu\\"',
+    ),
+    "interpolation single outer":
+      "RUN powershell -Command '$a=$env:SystemDrive; ri \"$a\\app\\update.msu\"'\n",
+    "interpolation exec form":
+      'RUN ["powershell","-Command","$a=$env:SystemDrive; ri \\"$a\\\\app\\\\update.msu\\""]\n',
+    "gl alias": ps("ri ((gl).Path + '\\update.msu')"),
+    "pwd alias WORKDIR":
+      "WORKDIR C:\\app\n" + ps("ri ((pwd).Path + '\\update.msu')"),
+    "Set-Variable positional": ps(
+      "Set-Variable a $env:SystemDrive; ri ((Get-Variable a).Value + '\\app\\update.msu')",
+    ),
+    "sv gv alias": ps(
+      "sv a $env:SystemDrive; ri ((gv a).Value + '\\app\\update.msu')",
+    ),
+    "Get-Variable after assign": ps(
+      "$a=$env:SystemDrive; ri ((Get-Variable a).Value + '\\app\\update.msu')",
+    ),
+    "Get-Content env": ps(
+      "ri ((Get-Content env:SystemDrive) + '\\app\\update.msu')",
+    ),
+    "gc env": ps("ri ((gc env:SystemDrive) + '\\app\\update.msu')"),
+  };
+  for (const [name, line] of Object.entries(cases)) {
+    const dir = tempTree({ Dockerfile: sc + bound + line + install });
+    const r = run(["scan", dir, "--json"]);
+    assert.equal(r.code, 1, name);
+    assert.equal(JSON.parse(r.stdout).overall, "AT-RISK", name);
+  }
+  const controls = {
+    "args index elsewhere": ps(
+      "function zap { ri $args[0] }; zap C:\\other\\x.msu",
+    ),
+    "interpolation elsewhere": ps(
+      '$a=$env:SystemDrive; ri \\"$a\\other\\x.msu\\"',
+    ),
+    "gl WORKDIR other":
+      "WORKDIR C:\\other\n" + ps("ri ((gl).Path + '\\x.msu')"),
+    "Set-Variable elsewhere": ps(
+      "Set-Variable a $env:SystemDrive; ri ((Get-Variable a).Value + '\\other\\x.msu')",
+    ),
+    "Get-Content elsewhere": ps(
+      "ri ((Get-Content env:SystemDrive) + '\\other\\x.msu')",
+    ),
+  };
+  for (const [name, line] of Object.entries(controls)) {
+    const dir = tempTree({ Dockerfile: sc + bound + line + install });
+    const r = run(["scan", dir, "--json"]);
+    assert.equal(r.code, 0, name);
+    assert.equal(JSON.parse(r.stdout).overall, "PATCHED", name);
+  }
+});

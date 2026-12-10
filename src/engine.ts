@@ -2435,6 +2435,17 @@ interface SegmentContext {
   pipelineValues?: string[] | null;
   /** Function/scriptblock invocation nesting, against recursion. */
   callDepth?: number;
+  /**
+   * Current location of this process after Set-Location / cd /
+   * Push-Location: undefined is the stage WORKDIR, a string is
+   * the derived location, null is a location that cannot be
+   * derived. Shared across the segments of one process; a nested
+   * powershell process starts again at the WORKDIR.
+   */
+  psLocation?: {
+    value: string | null | undefined;
+    stack: Array<string | null | undefined>;
+  };
 }
 
 const PROVEN: SegmentContext = {
@@ -2460,6 +2471,7 @@ function processChain(
   const psFunctions = inherited.psFunctions ?? new Map<string, PsFunction>();
   const psAliases = inherited.psAliases ?? new Map<string, string | null>();
   const psRemovedAliases = inherited.psRemovedAliases ?? new Set<string>();
+  const psLocation = inherited.psLocation ?? { value: undefined, stack: [] };
   segments.forEach((segment, idx) => {
     let orFallback = false;
     let separatorMask = false;
@@ -2495,6 +2507,7 @@ function processChain(
       psAliases,
       psRemovedAliases,
       callDepth: inherited.callDepth,
+      psLocation,
       pipelineValues:
         idx > 0 && ops[idx - 1] === "|"
           ? pipelineLiteralValues(segments[idx - 1] ?? "", psVars)
@@ -2643,6 +2656,28 @@ function arrayArgItems(arg: string): string[] | null {
 }
 
 /**
+ * Builder cmdlets that return a path or a variable value, with
+ * their standard PowerShell aliases: Resolve-Path (rvpa),
+ * Get-Location (gl, pwd), Get-Item (gi), Get-ChildItem (gci),
+ * Get-Variable (gv) and Get-Content (gc, cat, type). Every alias
+ * derives exactly like the full name, or blocks a safe verdict
+ * when the returned value cannot be derived.
+ */
+const BUILDER_VERBS =
+  "resolve-path|rvpa|get-location|gl|pwd|get-item|gi|get-childitem|gci|get-variable|gv|get-content|gc|cat|type";
+const BUILDER_HEAD_RE = new RegExp(
+  "^(?:[A-Za-z][A-Za-z0-9]*(?:\\.[A-Za-z][A-Za-z0-9]*)+\\\\)?(" +
+    BUILDER_VERBS +
+    ")\\b([\\s\\S]*)$",
+  "i",
+);
+const BUILDER_GATE_RE = new RegExp(
+  "^(?:\\(\\s*)?(?:" + BUILDER_VERBS + ")\\b",
+  "i",
+);
+const BUILDER_BARE_RE = new RegExp("^(?:" + BUILDER_VERBS + ")\\b", "i");
+
+/**
  * A call argument derivable as one literal string: a quoted or bare
  * literal, a parenthesized literal, a known string variable, or a
  * Join-Path of literals. Null when it cannot be derived; the caller
@@ -2676,16 +2711,20 @@ function literalCallArg(
     // "$a\app\update.msu" with $a='C:' names that path. An
     // underivable variable is null, never a guessed path.
     expanded = expanded.replace(
-      /\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g,
-      (whole, braced: string, plain: string) => {
-        const name = braced ?? plain ?? "";
+      /\$\(\s*\$(?:(?:script|global|local|private|variable):)?([A-Za-z_][A-Za-z0-9_]*)(?:\s*\.\s*(?:path|providerpath|value|fullname))?\s*\)|\$\{(?:(?:script|global|local|private|variable):)?([A-Za-z_][A-Za-z0-9_]*)\}|\$(?:(?:script|global|local|private|variable):)?([A-Za-z_][A-Za-z0-9_]*)/gi,
+      (whole, sub: string, braced: string, plain: string) => {
+        const name = sub ?? braced ?? plain ?? "";
         if (/^(null|true|false)$/i.test(name)) return whole;
-        const known = psVars?.get(name.toLowerCase());
-        if (known?.kind !== "string") {
+        if (/^pwd$/i.test(name)) {
+          if (workdir) return workdir;
           ok = false;
           return whole;
         }
-        return known.value;
+        const known = psVars?.get(name.toLowerCase());
+        if (known?.kind === "string") return known.value;
+        if (known?.kind === "array") return known.items.join(" ");
+        ok = false;
+        return whole;
       },
     );
     return ok ? expanded : null;
@@ -2693,13 +2732,23 @@ function literalCallArg(
   // A builder expression in argument position (Resolve-Path,
   // (Get-Item env:SystemDrive).Value, (Get-Location).Path, $PWD)
   // derives to the path it returns, like a static builder does.
+  // A bare short alias (gl, pwd, cat, type) in argument position
+  // is a literal word, not a command, so those forms need the
+  // parentheses or an env: argument that make them a builder.
   if (
-    /^(?:\(\s*)?(?:resolve-path|get-location|get-item|get-childitem|gi|gci)\b/i.test(
-      trimmed,
-    ) ||
+    new RegExp(
+      "^(?:\\(\\s*(?:" +
+        BUILDER_VERBS +
+        ")\\b|(?:resolve-path|rvpa|get-location|get-item|gi|get-childitem|gci|get-variable|gv|get-content|gc)(?:\\s|$)|(?:cat|type)\\s+env:)",
+      "i",
+    ).test(trimmed) ||
     /^\$(?:\{pwd\}?|pwd\b)/i.test(trimmed)
   ) {
-    return deriveBuilderExpression(trimmed, psVars, envVars, workdir);
+    const derived = deriveBuilderExpression(trimmed, psVars, envVars, workdir);
+    // A parenthesized builder inside a larger expression
+    // (((gl).Path + '\update.msu')) derives through the
+    // concatenation handling below, not as one builder call.
+    if (derived !== null || !trimmed.startsWith("(")) return derived;
   }
   const paren = trimmed.match(/^\(([\s\S]*)\)$/);
   if (paren) return literalCallArg(paren[1] ?? "", psVars, envVars, workdir);
@@ -2859,8 +2908,12 @@ function builderArg(rest: string): string | null {
  * Derive a builder expression that returns a path: Resolve-Path
  * of a literal, (Get-Item env:NAME).Value and its Get-ChildItem
  * form, (Get-Item <path>).FullName and friends, (Get-Location)
- * / (Get-Location).Path and $PWD / $PWD.Path (the stage WORKDIR
- * when one is known). Null when the returned path cannot be
+ * / (Get-Location).Path and $PWD / $PWD.Path (the current
+ * location when one is known), (Get-Variable a).Value for a
+ * variable with a derivable value, and (Get-Content
+ * env:NAME) for the fixed environment value. Standard aliases
+ * (rvpa, gl, pwd, gi, gci, gv, gc, cat, type) derive exactly
+ * like the full names. Null when the returned path cannot be
  * derived; the caller blocks a safe verdict when such a builder
  * sits in a segment touching the patch state.
  */
@@ -2882,9 +2935,7 @@ function deriveBuilderExpression(
   if (parenMember && parenMember.end !== trimmed.length) return null;
   const core = (parenMember ? parenMember.core : trimmed).trim();
   const member = parenMember?.member ?? null;
-  const head = core.match(
-    /^(?:[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)+\\)?(resolve-path|get-location|get-item|get-childitem|gi|gci)\b([\s\S]*)$/i,
-  );
+  const head = core.match(BUILDER_HEAD_RE);
   if (!head?.[1]) {
     // A parenthesized builder with a member, one level in:
     // ((Get-Item env:SystemDrive).Value).
@@ -2893,7 +2944,17 @@ function deriveBuilderExpression(
     }
     return null;
   }
-  const verb = head[1].toLowerCase();
+  const alias = head[1].toLowerCase();
+  const verb =
+    alias === "rvpa"
+      ? "resolve-path"
+      : alias === "gl" || alias === "pwd"
+        ? "get-location"
+        : alias === "gv"
+          ? "get-variable"
+          : alias === "gc" || alias === "cat" || alias === "type"
+            ? "get-content"
+            : alias;
   const rest = head[2] ?? "";
   if (verb === "get-location") {
     if (rest.trim() !== "") return null;
@@ -2904,6 +2965,82 @@ function deriveBuilderExpression(
       ? workdir
         ? workdir
         : null
+      : null;
+  }
+  if (verb === "get-variable") {
+    // (Get-Variable a).Value and Get-Variable a -ValueOnly name
+    // the value held in $a, however it was set: a plain
+    // assignment, Set-Variable/sv positional or named, or
+    // New-Variable/nv. A variable with no derivable value, a
+    // dynamic name, or the bare PSVariable object derives
+    // nothing; the caller blocks a safe verdict.
+    const tokens = splitArgTokens(rest);
+    let name: string | null = null;
+    let valueOnly = false;
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i] ?? "";
+      const flag = token.match(
+        /^-(name|valueonly|scope|visibility)(?:[:=]([\s\S]*))?$/i,
+      );
+      if (flag?.[1]) {
+        const param = flag[1].toLowerCase();
+        if (param === "valueonly") {
+          valueOnly = true;
+          continue;
+        }
+        const value = flag[2] || tokens[i + 1];
+        if (!value) return null;
+        if (!flag[2]) i += 1;
+        if (param === "name") {
+          if (name !== null) return null;
+          name = value;
+        }
+        continue;
+      }
+      if (token.startsWith("-") || name !== null) return null;
+      name = token;
+    }
+    const bare = name === null ? null : stripQuotes(name.trim());
+    if (!bare || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(bare)) return null;
+    if (!valueOnly && member !== "value") return null;
+    if (valueOnly && member !== null && member !== "tostring") return null;
+    if (/^pwd$/i.test(bare)) return workdir ? workdir : null;
+    const known = psVars?.get(bare.toLowerCase());
+    return known?.kind === "string" ? known.value : null;
+  }
+  if (verb === "get-content") {
+    // Get-Content over the env: drive returns the environment
+    // value itself, exactly like $env:NAME. The content of a
+    // file cannot be derived, so that form derives nothing.
+    const tokens = splitArgTokens(rest);
+    let arg: string | null = null;
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i] ?? "";
+      const flag = token.match(
+        /^-(path|literalpath|raw|totalcount|tail|head|encoding|delimiter)(?:[:=]([\s\S]*))?$/i,
+      );
+      if (flag?.[1]) {
+        const param = flag[1].toLowerCase();
+        if (param === "raw") continue;
+        const value = flag[2] || tokens[i + 1];
+        if (!value) return null;
+        if (!flag[2]) i += 1;
+        if (param === "path" || param === "literalpath") {
+          if (arg !== null) return null;
+          arg = value;
+        }
+        continue;
+      }
+      if (token.startsWith("-") || arg !== null) return null;
+      arg = token;
+    }
+    if (arg === null) return null;
+    const envArg = stripQuotes(arg.trim()).match(
+      /^env:[\\/]?([A-Za-z_][A-Za-z0-9_()]*)$/i,
+    );
+    if (!envArg?.[1]) return null;
+    return member === null || member === "tostring"
+      ? envValue(envVars, envArg[1])
       : null;
   }
   const arg = builderArg(rest);
@@ -2937,7 +3074,7 @@ function deriveBuilderExpression(
   // environment entry; its .Value is the fixed Windows value,
   // exactly like $env:NAME.
   const envArg = stripQuotes(arg.trim()).match(
-    /^env:([A-Za-z_][A-Za-z0-9_()]*)$/i,
+    /^env:[\\/]?([A-Za-z_][A-Za-z0-9_()]*)$/i,
   );
   if (envArg?.[1]) {
     return member === "value" ? envValue(envVars, envArg[1]) : null;
@@ -3000,21 +3137,21 @@ function strictLiteralExpr(
     );
     return values.every((value) => value !== null) ? values.join("") : null;
   }
-  if (
-    /^(?:\(\s*)?(?:resolve-path|get-location|get-item|get-childitem|gi|gci)\b/i.test(
-      trimmed,
-    ) ||
-    /^\$(?:\{pwd\}?|pwd\b)/i.test(trimmed)
-  ) {
-    return deriveBuilderExpression(trimmed, psVars, envVars, workdir);
+  if (BUILDER_GATE_RE.test(trimmed) || /^\$(?:\{pwd\}?|pwd\b)/i.test(trimmed)) {
+    const derived = deriveBuilderExpression(trimmed, psVars, envVars, workdir);
+    if (derived !== null || !trimmed.startsWith("(")) return derived;
   }
-  const varRef = trimmed.match(/^\$([A-Za-z_][A-Za-z0-9_]*)$/);
-  if (varRef?.[1]) {
-    const known = psVars?.get(varRef[1].toLowerCase());
+  const varRef = trimmed.match(
+    /^\$(?:\{(?:(?:script|global|local|private|variable):)?([A-Za-z_][A-Za-z0-9_]*)\}|(?:(?:script|global|local|private|variable):)?([A-Za-z_][A-Za-z0-9_]*))$/,
+  );
+  const varName = varRef?.[1] ?? varRef?.[2];
+  if (varName) {
+    if (/^pwd$/i.test(varName)) return workdir ? workdir : null;
+    const known = psVars?.get(varName.toLowerCase());
     return known?.kind === "string" ? known.value : null;
   }
   const memberRef = trimmed.match(
-    /^\$([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*(value|fullname|path|providerpath|name|directoryname|extension)$/i,
+    /^\$(?:(?:script|global|local|private|variable):)?([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*(value|fullname|path|providerpath|name|directoryname|extension)$/i,
   );
   if (memberRef?.[1] && memberRef[2]) {
     const known = psVars?.get(memberRef[1].toLowerCase());
@@ -3838,15 +3975,16 @@ function recordPsAssignment(
     return value === null ? (member[7] ?? "") : null;
   }
   const plain = segment.match(
-    /^\s*(?:\[[A-Za-z][A-Za-z0-9_.]*\]\s*)?\$([A-Za-z_][A-Za-z0-9_]*)\s*(\+?=)\s*([\s\S]*)$/,
+    /^\s*(?:\[[A-Za-z][A-Za-z0-9_.]*\]\s*)?\$(?:\{(?:(?:script|global|local|private|variable):)?([A-Za-z_][A-Za-z0-9_]*)\}|(?:(?:script|global|local|private|variable):)?([A-Za-z_][A-Za-z0-9_]*))\s*(\+?=)\s*([\s\S]*)$/,
   );
-  if (!plain?.[1] || /^(null|true|false|_|args|psitem)$/i.test(plain[1])) {
+  const plainName = plain?.[1] ?? plain?.[2];
+  if (!plainName || /^(null|true|false|_|args|psitem)$/i.test(plainName)) {
     return undefined;
   }
-  const name = plain[1].toLowerCase();
-  const rhs = plain[3] ?? "";
+  const name = plainName.toLowerCase();
+  const rhs = plain?.[4] ?? "";
   const literal = literalVar(rhs, psVars, envVars, workdir);
-  if (plain[2] === "+=") {
+  if (plain?.[3] === "+=") {
     const known = psVars.get(name);
     if (known?.kind === "array" && literal?.kind === "array") {
       known.items.push(...literal.items);
@@ -4135,24 +4273,35 @@ function splitArgTokens(text: string): string[] {
  * Bind call arguments to a function/scriptblock body: positional
  * arguments fill param() parameters in order, -name value binds
  * by name (or unambiguous prefix), a parameter default fills an
- * unbound parameter, and the rest is $args. A literal argument
- * substitutes as that literal, so zap C:\\other\\x.msu deletes
- * elsewhere and keeps a bound file proven; an argument that
- * cannot be derived stays a variable and is judged
- * conservatively downstream.
+ * unbound parameter, and the rest is $args, including an indexed
+ * or sliced $args[0] / $args[-1] / $args[0..1]. A literal
+ * argument substitutes as that literal, so zap C:\\other\\x.msu
+ * deletes elsewhere and keeps a bound file proven; inside a
+ * double-quoted string the raw value interpolates, exactly as
+ * PowerShell builds it, and inside single quotes nothing
+ * substitutes. An argument that cannot be derived stays a
+ * variable and is judged conservatively downstream.
  */
 function bindPsFunction(
   fn: PsFunction,
   argTokens: string[],
   psVars?: Map<string, PsVar>,
 ): string {
-  const bound = new Map<string, string>();
+  const bound = new Map<string, { rendered: string; raw: string | null }>();
   const positional: string[] = [];
-  const render = (token: string): string => {
+  const render = (token: string): { rendered: string; raw: string | null } => {
     const literal = literalCallArg(token, psVars);
-    if (literal !== null) return "'" + literal.replace(/'/g, "''") + "'";
-    if (/^\$[A-Za-z_]/.test(token)) return token;
-    return "'" + token.replace(/'/g, "''") + "'";
+    if (literal !== null) {
+      return {
+        rendered: "'" + literal.replace(/'/g, "''") + "'",
+        raw: literal,
+      };
+    }
+    if (/^\$[A-Za-z_]/.test(token)) return { rendered: token, raw: null };
+    return {
+      rendered: "'" + token.replace(/'/g, "''") + "'",
+      raw: token,
+    };
   };
   for (let i = 0; i < argTokens.length; i++) {
     const token = argTokens[i] ?? "";
@@ -4172,14 +4321,13 @@ function bindPsFunction(
           bound.set(matches[0].name, render(argTokens[i + 1] ?? ""));
           i += 1;
         } else {
-          bound.set(matches[0].name, "'true'");
+          bound.set(matches[0].name, { rendered: "'true'", raw: null });
         }
         continue;
       }
     }
     positional.push(token);
   }
-  let body = fn.body;
   let nextPositional = 0;
   for (const param of fn.params) {
     let value = bound.get(param.name);
@@ -4192,17 +4340,141 @@ function bindPsFunction(
       param.hasDefault &&
       param.defaultValue !== null
     ) {
-      value = "'" + param.defaultValue.replace(/'/g, "''") + "'";
+      value = {
+        rendered: "'" + param.defaultValue.replace(/'/g, "''") + "'",
+        raw: param.defaultValue,
+      };
     }
-    if (value === undefined) continue;
-    const name = param.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    body = body
-      .replace(new RegExp("\\$\\{" + name + "\\}", "gi"), value)
-      .replace(new RegExp("\\$" + name + "\\b(?!\\s*[.\\[])", "gi"), value);
+    if (value !== undefined) bound.set(param.name, value);
   }
-  const rest = positional.slice(nextPositional);
-  if (rest.length > 0) {
-    body = body.replace(/\$args\b/gi, rest.map(render).join(" "));
+  const rest = positional.slice(nextPositional).map(render);
+  // The elements an $args index or slice selects, or null when
+  // the index expression is not a standard integer, range or
+  // comma list of those.
+  const argsSelection = (
+    indexText: string,
+  ): Array<{ rendered: string; raw: string | null }> | null => {
+    const picked: Array<{ rendered: string; raw: string | null }> = [];
+    for (const part of indexText.split(",")) {
+      const range = part.trim().match(/^(-?\d+)\s*\.\.\s*(-?\d+)$/);
+      const single = part.trim().match(/^-?\d+$/);
+      if (!range && !single) return null;
+      const from = Number(range ? range[1] : part.trim());
+      const to = Number(range ? range[2] : part.trim());
+      const step = from <= to ? 1 : -1;
+      for (let at = from; step > 0 ? at <= to : at >= to; at += step) {
+        const index = at < 0 ? rest.length + at : at;
+        const item = rest[index];
+        if (item !== undefined) picked.push(item);
+        if (picked.length > 64) return null;
+      }
+    }
+    return picked;
+  };
+  const safeRaw = (raw: string | null): string | null =>
+    raw !== null && !/["$`]/.test(raw) ? raw : null;
+  // Substitute bound parameters and $args, quote-aware: single
+  // quotes are literal, a double-quoted string interpolates the
+  // raw value (and "$args[0]" there is $args plus the literal
+  // text [0], not an index), and everywhere else the quoted
+  // literal stands in argument position. A member or index on a
+  // parameter stays a variable for conservative handling.
+  let body = "";
+  let quote: string | null = null;
+  for (let i = 0; i < fn.body.length; i++) {
+    const ch = fn.body[i] ?? "";
+    if (quote === "'") {
+      body += ch;
+      if (ch === "'") {
+        if (fn.body[i + 1] === "'") {
+          body += "'";
+          i += 1;
+        } else {
+          quote = null;
+        }
+      }
+      continue;
+    }
+    if (ch === "'" && quote === null) {
+      quote = "'";
+      body += ch;
+      continue;
+    }
+    if (ch === '"') {
+      quote = quote === '"' ? null : '"';
+      body += ch;
+      continue;
+    }
+    if (ch !== "$") {
+      body += ch;
+      continue;
+    }
+    const tail = fn.body.slice(i);
+    const braced = tail.match(
+      /^\$\{(?:(?:script|global|local|private|variable):)?([A-Za-z_][A-Za-z0-9_]*)\}(\s*\[[^\]]*\])?/i,
+    );
+    const plain = braced
+      ? null
+      : tail.match(
+          /^\$(?:(?:script|global|local|private|variable):)?([A-Za-z_][A-Za-z0-9_]*)(\s*\[[^\]]*\])?/i,
+        );
+    const ref = braced ?? plain;
+    if (!ref?.[1]) {
+      body += ch;
+      continue;
+    }
+    const name = ref[1].toLowerCase();
+    const indexSuffix = ref[2] ?? "";
+    if (name === "args") {
+      if (quote === '"') {
+        // Interpolation joins the remaining arguments; a
+        // following [0] is literal text in the string.
+        const raws = rest.map((item) => safeRaw(item.raw));
+        if (rest.length > 0 && raws.every((raw) => raw !== null)) {
+          body += raws.join(" ");
+          i += ref[0].length - indexSuffix.length - 1;
+          continue;
+        }
+      } else if (indexSuffix !== "") {
+        const inner = indexSuffix.match(/\[\s*([^\]]*)\]/)?.[1] ?? "";
+        const picked = argsSelection(inner);
+        if (picked !== null) {
+          body +=
+            picked.length > 0
+              ? picked.map((item) => item.rendered).join(" ")
+              : "$null";
+          i += ref[0].length - 1;
+          continue;
+        }
+      } else if (rest.length > 0) {
+        body += rest.map((item) => item.rendered).join(" ");
+        i += ref[0].length - 1;
+        continue;
+      }
+      body += ch;
+      continue;
+    }
+    const value = bound.get(name);
+    if (value === undefined) {
+      body += ch;
+      continue;
+    }
+    if (quote === '"') {
+      const raw = safeRaw(value.raw);
+      if (raw === null) {
+        body += ch;
+        continue;
+      }
+      body += raw;
+      i += ref[0].length - indexSuffix.length - 1;
+      continue;
+    }
+    if (indexSuffix !== "" || /^\s*\./.test(tail.slice(ref[0].length))) {
+      body += ch;
+      continue;
+    }
+    body += value.rendered;
+    i += ref[0].length - 1;
   }
   return body;
 }
@@ -4626,6 +4898,9 @@ const KNOWN_ALIAS_TARGETS = new Set([
   "get-item",
   "get-childitem",
   "get-content",
+  "get-variable",
+  "set-variable",
+  "new-variable",
   "test-path",
   "write-host",
   "write-output",
@@ -4695,12 +4970,21 @@ const KNOWN_ALIAS_TARGETS = new Set([
   "gi",
   "gci",
   "gc",
+  "gv",
+  "sv",
+  "set",
+  "nv",
+  "rvpa",
+  "gl",
   "ls",
   "dir",
   "cat",
   "type",
   "cd",
   "sl",
+  "chdir",
+  "pushd",
+  "popd",
   "pwd",
   "sleep",
   "del",
@@ -4803,6 +5087,174 @@ function processAliasDefinition(
 }
 
 /**
+ * Record a Set-Variable / New-Variable definition (positional
+ * Set-Variable a $env:SystemDrive, named -Name/-Value in any
+ * order, parameter-name prefixes, and the sv / set / nv
+ * aliases) in the process variable map, so a later
+ * (Get-Variable a).Value or $a names that value exactly like a
+ * plain assignment. A value that cannot be derived records an
+ * unknown variable; a name that cannot be derived may set any
+ * variable and blocks a safe verdict. Returns true when the
+ * segment was a variable definition.
+ */
+function processVariableDefinition(
+  state: StageState,
+  segment: string,
+  ctx: SegmentContext,
+): boolean {
+  const verb = segment.match(
+    /^\s*(?:[&.]\s*)?(?:(?:[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)+\\)?)?(set-variable|new-variable|sv|nv|set)(?=\s|$)/i,
+  );
+  if (!verb?.[1]) return false;
+  const verbName = verb[1].toLowerCase();
+  // A user alias or a removed standard alias shadows sv/set/nv;
+  // the alias handling downstream decides what runs.
+  if (
+    verbName !== "set-variable" &&
+    verbName !== "new-variable" &&
+    (ctx.psAliases?.has(verbName) || ctx.psRemovedAliases?.has(verbName))
+  ) {
+    return false;
+  }
+  if (/>>?/.test(segment)) return false;
+  const psVars = ctx.psVars ?? new Map<string, PsVar>();
+  const tokens = splitArgTokens(
+    segment.slice((verb.index ?? 0) + verb[0].length),
+  );
+  const args = parsePsArgs(
+    tokens,
+    ["name", "value", "description", "option", "scope", "visibility"],
+    ["force", "passthru"],
+  );
+  const positional = [...args.positional];
+  const rawName = args.named.get("name") ?? positional.shift() ?? null;
+  const rawValue = args.named.get("value") ?? positional.shift() ?? null;
+  const name = rawName === null ? null : stripQuotes(rawName.trim());
+  if (
+    args.unknown ||
+    positional.length > 0 ||
+    name === null ||
+    !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)
+  ) {
+    // The cmd form set NAME=value is not a PowerShell variable
+    // definition; leave it to the cmd handling downstream.
+    if (verbName === "set" && rawName !== null && rawName.includes("=")) {
+      return false;
+    }
+    markOpaque(state);
+    return true;
+  }
+  const workdir = state.workdirUnknown ? undefined : state.workdir || undefined;
+  if (rawValue === null) {
+    psVars.set(name.toLowerCase(), { kind: "string", value: "" });
+    return true;
+  }
+  const literal = literalVar(rawValue, psVars, state.vars, workdir);
+  psVars.set(name.toLowerCase(), literal ?? { kind: "unknown" });
+  return true;
+}
+
+/**
+ * Record a Set-Location / cd / sl / chdir / Push-Location /
+ * pushd / Pop-Location / popd in this process, so a later
+ * Get-Location/gl/pwd, $PWD, Resolve-Path of a relative path
+ * or plain relative write resolves at the location the command
+ * actually moved to, not the stage WORKDIR. A target that
+ * cannot be derived makes the location unknown, which blocks a
+ * safe verdict wherever the location is used. Returns true
+ * when the segment was a location change.
+ */
+function processLocationChange(
+  state: StageState,
+  segment: string,
+  ctx: SegmentContext,
+  shell: "cmd" | "powershell" | "other",
+): boolean {
+  if (
+    /\[\s*(?:system\.)?environment\s*\]\s*::\s*currentdirectory\s*=/i.test(
+      segment,
+    ) ||
+    /\[\s*(?:system\.)?io\s*\.\s*directory\s*\]\s*::\s*setcurrentdirectory\s*\(/i.test(
+      segment,
+    )
+  ) {
+    // The process current directory moved under .NET relative
+    // paths; which directory that is cannot be proven here.
+    if (ctx.psLocation) ctx.psLocation.value = null;
+    return false;
+  }
+  const verb = segment.match(
+    /^\s*(?:[&.]\s*)?(?:(?:[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)+\\)?)?(set-location|push-location|pop-location|sl|cd|chdir|pushd|popd)(?=\s|$)/i,
+  );
+  if (!verb?.[1]) return false;
+  const verbName = verb[1].toLowerCase();
+  if (
+    verbName !== "set-location" &&
+    verbName !== "push-location" &&
+    verbName !== "pop-location" &&
+    (ctx.psAliases?.has(verbName) || ctx.psRemovedAliases?.has(verbName))
+  ) {
+    return false;
+  }
+  if (/>>?/.test(segment)) return false;
+  const holder = ctx.psLocation;
+  if (!holder) return true;
+  if (verbName === "pop-location" || verbName === "popd") {
+    if (holder.stack.length > 0) holder.value = holder.stack.pop();
+    return true;
+  }
+  const tokens = splitArgTokens(
+    segment.slice((verb.index ?? 0) + verb[0].length),
+  );
+  const args = parsePsArgs(
+    tokens,
+    ["path", "literalpath", "stackname"],
+    ["passthru"],
+  );
+  const positional = [...args.positional].filter(
+    (token) => !/^\/d$/i.test(token),
+  );
+  const rawTarget =
+    args.named.get("path") ??
+    args.named.get("literalpath") ??
+    positional.shift() ??
+    null;
+  if (verbName === "push-location" || verbName === "pushd") {
+    holder.stack.push(holder.value);
+  }
+  if (rawTarget === null) {
+    // cd with no argument prints the directory under cmd and
+    // goes home under PowerShell; neither is the WORKDIR.
+    if (shell !== "cmd") holder.value = null;
+    return true;
+  }
+  const workdir = state.workdirUnknown ? undefined : state.workdir || undefined;
+  const target =
+    args.unknown || positional.length > 0
+      ? null
+      : literalCallArg(rawTarget, ctx.psVars, state.vars, workdir);
+  if (target === null || target === "" || target.startsWith("~")) {
+    holder.value = null;
+    return true;
+  }
+  if (/^[a-z]:[\\/]/i.test(target) || /^\\\\/.test(target)) {
+    holder.value = target;
+    return true;
+  }
+  if (/^[\\/]/.test(target)) {
+    const drive = workdir?.match(/^[a-z]:/i)?.[0];
+    holder.value = drive ? drive + target : null;
+    return true;
+  }
+  if (/^[a-z]:/i.test(target) || !workdir) {
+    holder.value = null;
+    return true;
+  }
+  holder.value = combinePathParts([workdir, target]);
+  return true;
+}
+
+/**
  * A [scriptblock]::Create(<literal>).Invoke() (or the same
  * scriptblock handed to Invoke-Command/iex, or called with &) is
  * analyzed as the commands it runs, like a literal { ... } block.
@@ -4870,7 +5322,7 @@ function isReadOnlySegment(segment: string): boolean {
   ) {
     return true;
   }
-  return /^(?:test-path|get-item|get-childitem|gi|gci|resolve-path|get-location|get-content|gc|cat|type|ls|dir)\b/i.test(
+  return /^(?:test-path|get-item|get-childitem|gi|gci|resolve-path|rvpa|get-location|gl|pwd|get-variable|gv|get-content|gc|cat|type|ls|dir)\b/i.test(
     trimmed,
   );
 }
@@ -4882,18 +5334,193 @@ function isReadOnlySegment(segment: string): boolean {
  * touching the patch state such a reference may name any file.
  */
 function hasUnknownPsVar(segment: string): boolean {
-  const withoutSingleQuoted = segment.replace(/'[^']*'/g, "''");
-  for (const match of withoutSingleQuoted.matchAll(
-    /\$(?:\{)?([A-Za-z_][A-Za-z0-9_]*)/g,
-  )) {
-    const name = (match[1] ?? "").toLowerCase();
+  let quote: string | null = null;
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i] ?? "";
+    if (quote === "'") {
+      if (ch === "'") {
+        if (segment[i + 1] === "'") i += 1;
+        else quote = null;
+      }
+      continue;
+    }
+    if (ch === "'" && quote === null) {
+      quote = "'";
+      continue;
+    }
+    if (ch === '"') {
+      quote = quote === '"' ? null : '"';
+      continue;
+    }
+    if (ch !== "$") continue;
+    const name = segment
+      .slice(i)
+      .match(/^\$\{?([A-Za-z_][A-Za-z0-9_]*)/)?.[1]
+      ?.toLowerCase();
+    if (!name) continue;
     if (name === "null" || name === "true" || name === "false") continue;
-    const after =
-      withoutSingleQuoted[(match.index ?? 0) + match[0].length] ?? "";
-    if (after === ":") continue;
     return true;
   }
   return false;
+}
+
+/**
+ * Substitute known PowerShell variables in a segment, quote-aware:
+ * a double-quoted string interpolates the raw value
+ * ("$a\app\update.msu" with $a='C:' names that path, in shell,
+ * single-quote-outer and exec-form wrappers alike), single quotes
+ * are literal, and everywhere else the quoted literal stands in
+ * argument position. A member access ($f.Value, $f.FullName) and
+ * an array index ($a[0]) derive from the recorded value. A
+ * variable that cannot be derived stays in place, so the caller
+ * blocks a safe verdict in a segment touching the patch state.
+ */
+function substitutePsVars(
+  segment: string,
+  psVars: Map<string, PsVar>,
+  workdir?: string,
+): string {
+  const quoteLiteral = (value: string): string =>
+    "'" + value.replace(/'/g, "''") + "'";
+  const memberValue = (value: string, member: string): string => {
+    const kind = member.toLowerCase();
+    if (kind === "name") return baseName(value);
+    if (kind === "directoryname") {
+      const at = Math.max(value.lastIndexOf("\\"), value.lastIndexOf("/"));
+      return at > 0 ? value.slice(0, at) : "";
+    }
+    if (kind === "extension") {
+      return baseName(value).match(/\.[^.]*$/)?.[0] ?? "";
+    }
+    return value;
+  };
+  let out = "";
+  let quote: string | null = null;
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i] ?? "";
+    if (quote === "'") {
+      out += ch;
+      if (ch === "'") {
+        if (segment[i + 1] === "'") {
+          out += "'";
+          i += 1;
+        } else {
+          quote = null;
+        }
+      }
+      continue;
+    }
+    if (ch === "'" && quote === null) {
+      quote = "'";
+      out += ch;
+      continue;
+    }
+    if (ch === '"') {
+      quote = quote === '"' ? null : '"';
+      out += ch;
+      continue;
+    }
+    if (ch !== "$") {
+      out += ch;
+      continue;
+    }
+    const tail = segment.slice(i);
+    // A $(...) subexpression inside a double-quoted string
+    // executes: "$($a)\app\update.msu" interpolates $a.
+    const sub =
+      quote === '"'
+        ? tail.match(
+            /^\$\(\s*\$(?:(?:script|global|local|private|variable):)?([A-Za-z_][A-Za-z0-9_]*)(?:\s*\.\s*(value|fullname|path|providerpath|name|directoryname|extension))?\s*\)/i,
+          )
+        : null;
+    const ref =
+      sub ??
+      tail.match(
+        /^\$(?:\{(?:(?:script|global|local|private|variable):)?([A-Za-z_][A-Za-z0-9_]*)\}|(?:(?:script|global|local|private|variable):)?([A-Za-z_][A-Za-z0-9_]*))/i,
+      );
+    const name = (ref?.[1] ?? ref?.[2] ?? "").toLowerCase();
+    if (!ref || name === "") {
+      out += ch;
+      continue;
+    }
+    if (name === "pwd" && workdir) {
+      // $PWD and $PWD.Path name the current location; a member
+      // suffix is consumed with the reference.
+      const member = tail
+        .slice(ref[0].length)
+        .match(/^\s*\.\s*(?:path|providerpath)\b/i);
+      const consumed = ref[0].length + (sub ? 0 : (member?.[0].length ?? 0));
+      out += quote === '"' ? workdir : quoteLiteral(workdir);
+      i += consumed - 1;
+      continue;
+    }
+    const known = psVars.get(name);
+    if (quote === '"') {
+      const raw =
+        known?.kind === "string"
+          ? sub?.[2]
+            ? memberValue(known.value, sub[2])
+            : known.value
+          : known?.kind === "array" && !sub
+            ? known.items.join(" ")
+            : null;
+      if (raw === null || /["$`]/.test(raw)) {
+        out += ch;
+        continue;
+      }
+      out += raw;
+      i += ref[0].length - 1;
+      continue;
+    }
+    const after = tail.slice(ref[0].length);
+    const member = after.match(
+      /^\s*\.\s*(value|fullname|path|providerpath|name|directoryname|extension)\b/i,
+    );
+    if (member?.[1]) {
+      if (known?.kind !== "string") {
+        out += ch;
+        continue;
+      }
+      out += quoteLiteral(memberValue(known.value, member[1]));
+      i += ref[0].length + member[0].length - 1;
+      continue;
+    }
+    const index = after.match(/^\s*\[\s*(-?\d+)\s*\]/);
+    if (index?.[1] !== undefined) {
+      const at = Number(index[1]);
+      // Only an array index derives: a string index is one
+      // character, and a one-item @(...) assignment records as a
+      // string here, so $a[0] on a string stays underivable and
+      // blocks a safe verdict instead of naming that character.
+      const item =
+        known?.kind === "array"
+          ? known.items[at < 0 ? known.items.length + at : at]
+          : undefined;
+      if (item === undefined) {
+        out += ch;
+        continue;
+      }
+      out += quoteLiteral(item);
+      i += ref[0].length + index[0].length - 1;
+      continue;
+    }
+    if (/^\s*[.:[]/.test(after)) {
+      out += ch;
+      continue;
+    }
+    if (known?.kind === "string") {
+      out += quoteLiteral(known.value);
+      i += ref[0].length - 1;
+      continue;
+    }
+    if (known?.kind === "array") {
+      out += known.items.map(quoteLiteral).join(",");
+      i += ref[0].length - 1;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
 }
 
 /**
@@ -5007,11 +5634,7 @@ function foldBuilderExpressions(
         ctx,
       );
     }
-    if (
-      /^(?:resolve-path|get-location|get-item|get-childitem|gi|gci)\b/i.test(
-        trimmed,
-      )
-    ) {
+    if (BUILDER_BARE_RE.test(trimmed)) {
       return deriveBuilderExpression(trimmed, psVars, state.vars, workdir);
     }
     return undefined;
@@ -5022,7 +5645,7 @@ function foldBuilderExpressions(
   // $a = Get-Location. Folding it records the returned literal
   // as the variable value, like the parenthesized form.
   const assignment = segment.match(
-    /^(\s*\$[A-Za-z_][A-Za-z0-9_]*\s*\+?=\s*)([\s\S]+)$/,
+    /^(\s*\$(?:\{[^}]+\}|(?:(?:script|global|local|private|variable):)?[A-Za-z_][A-Za-z0-9_]*)\s*\+?=\s*)([\s\S]+)$/i,
   );
   if (assignment?.[1] && assignment[2]) {
     const rhs = assignment[2].trim();
@@ -5142,6 +5765,34 @@ function processSegment(
   segmentRaw: string,
   ctx: SegmentContext = PROVEN,
 ): void {
+  // A Set-Location / cd earlier in this process moves the
+  // current location away from the stage WORKDIR: relative
+  // paths, Get-Location/gl/pwd, $PWD and Resolve-Path of a
+  // relative path all resolve there for this segment, and the
+  // stage WORKDIR is restored afterwards so a later RUN or COPY
+  // still resolves against it.
+  const location = ctx.psLocation?.value;
+  if (location === undefined) {
+    processSegmentInner(state, segmentRaw, ctx);
+    return;
+  }
+  const savedWorkdir = state.workdir;
+  const savedUnknown = state.workdirUnknown;
+  state.workdir = location ? normalizePath(location, "") : "";
+  state.workdirUnknown = location === null;
+  try {
+    processSegmentInner(state, segmentRaw, ctx);
+  } finally {
+    state.workdir = savedWorkdir;
+    state.workdirUnknown = savedUnknown;
+  }
+}
+
+function processSegmentInner(
+  state: StageState,
+  segmentRaw: string,
+  ctx: SegmentContext = PROVEN,
+): void {
   let segment = segmentRaw.trim();
   if (segment === "") return;
 
@@ -5205,6 +5856,9 @@ function processSegment(
       psFunctions: undefined,
       psAliases: undefined,
       psRemovedAliases: undefined,
+      psLocation: ctx.psLocation
+        ? { value: ctx.psLocation.value, stack: [] }
+        : undefined,
       pipelineValues: undefined,
     });
     return;
@@ -5389,48 +6043,16 @@ function processSegment(
     });
     return;
   }
-  // A known literal string/array variable in argument position
-  // names its value: $p='C:\\other\\x.msu'; ri $p deletes
-  // elsewhere and keeps a bound file proven, while the same form
-  // naming the bound file deletes it. A member access ($f.Delete())
-  // keeps the variable form for the .NET receiver handling.
-  segment = segment.replace(
-    /\$([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*(value|fullname|path|providerpath|name|directoryname|extension)\b/gi,
-    (whole, name: string, member: string) => {
-      const known = psVars.get(name.toLowerCase());
-      if (known?.kind !== "string") return whole;
-      const kind = member.toLowerCase();
-      const value =
-        kind === "name"
-          ? baseName(known.value)
-          : kind === "directoryname"
-            ? known.value.slice(
-                0,
-                Math.max(
-                  known.value.lastIndexOf("\\"),
-                  known.value.lastIndexOf("/"),
-                ),
-              )
-            : kind === "extension"
-              ? (baseName(known.value).match(/\.[^.]*$/)?.[0] ?? "")
-              : known.value;
-      return "'" + value.replace(/'/g, "''") + "'";
-    },
-  );
-  segment = segment.replace(
-    /\$([A-Za-z_][A-Za-z0-9_]*)\b(?!\s*[.:[])/g,
-    (whole, name: string) => {
-      const known = psVars.get(name.toLowerCase());
-      if (known?.kind === "string") {
-        return "'" + known.value.replace(/'/g, "''") + "'";
-      }
-      if (known?.kind === "array") {
-        return known.items
-          .map((item) => "'" + item.replace(/'/g, "''") + "'")
-          .join(",");
-      }
-      return whole;
-    },
+  // A known literal string/array variable names its value:
+  // $p='C:\\other\\x.msu'; ri $p deletes elsewhere and keeps a
+  // bound file proven, while ri "$a\\app\\update.msu" with
+  // $a='C:' interpolates the prefix and deletes the bound file.
+  // A member access ($f.Delete()) keeps the variable form for
+  // the .NET receiver handling.
+  segment = substitutePsVars(
+    segment,
+    psVars,
+    state.workdirUnknown ? undefined : state.workdir || undefined,
   );
   const splat = expandSplats(segment, psVars);
   if (splat.opaque) {
@@ -5473,6 +6095,11 @@ function processSegment(
   // be derived is opaque and blocks a safe verdict. A definition
   // itself runs nothing.
   if (processAliasDefinition(state, segment, ctx)) return;
+  // Set-Variable/sv records the variable a later Get-Variable
+  // reads, and Set-Location/cd moves the location a later
+  // Get-Location/gl/pwd or relative path resolves at.
+  if (processVariableDefinition(state, segment, ctx)) return;
+  if (processLocationChange(state, segment, ctx, shell)) return;
   const aliasUse = segment.match(
     /^(\s*(?:[&.]\s*)?)([A-Za-z%][A-Za-z0-9_-]*)(?=[\s|;]|$)/,
   );
@@ -5594,6 +6221,9 @@ function processSegment(
           psFunctions: undefined,
           psAliases: undefined,
           psRemovedAliases: undefined,
+          psLocation: ctx.psLocation
+            ? { value: ctx.psLocation.value, stack: [] }
+            : undefined,
           pipelineValues: undefined,
         });
       }
@@ -5902,6 +6532,10 @@ function processRunHeredocs(
     const psFunctions = new Map<string, PsFunction>();
     const psAliases = new Map<string, string | null>();
     const psRemovedAliases = new Set<string>();
+    const psLocation: SegmentContext["psLocation"] = {
+      value: undefined,
+      stack: [],
+    };
     for (const rawLine of heredoc.body) {
       const line = rawLine.trim();
       if (line === "") continue;
@@ -5917,6 +6551,7 @@ function processRunHeredocs(
         psFunctions,
         psAliases,
         psRemovedAliases,
+        psLocation,
       });
     }
   }

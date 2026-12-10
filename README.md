@@ -112,8 +112,11 @@ call whose target cannot be derived blocks a safe verdict. An alias defined in t
 verb and is judged as that verb; an alias whose target cannot be
 derived blocks a safe verdict when invoked. A function defined in
 the same command binds its arguments the same way, in `$args` form
-and in `param($p)` form (`function zap { param($p) ri $p }; zap
-C:\app\update.msu`). RUN exec-form JSON
+including an indexed or sliced `$args[0]`, `$args[-1]` or
+`$args[0..1]` (`function zap { ri $args[0] }; zap
+C:\app\update.msu`) and in `param($p)` form (`function zap {
+param($p) ri $p }; zap C:\app\update.msu`), including a bound
+argument interpolated into a double-quoted string. RUN exec-form JSON
 (`RUN ["powershell","-Command","Set-Alias zap Remove-Item; zap
 C:\\app\\update.msu"]`) is analyzed as the one process it runs,
 exactly like the shell-form quoted `-Command` string, including a
@@ -147,21 +150,36 @@ quoted string, `%SystemDrive%` under cmd,
 `[Environment]::SystemDirectory`. A prefix held in a variable
 joins exactly like the inline form (`$a=$env:SystemDrive; ri
 ($a + '\app\update.msu')`, `$a='C:'; ri ($a +
-'\app\update.msu')`, including a two-hop assignment), and a
+'\app\update.msu')`, including a two-hop assignment), and
+interpolates into a double-quoted string the same way
+(`$a=$env:SystemDrive; ri "$a\app\update.msu"`, in shell-form,
+single-quote-outer and exec-form wrappers alike), and a
 builder that returns a path names that path: a defined function
 return value (`function p { 'C:\app\update.msu' }; ri (p)`),
 `ri (Resolve-Path 'C:\app\update.msu')`, the env: drive entry
 value (`ri ((Get-Item env:SystemDrive).Value +
-'\app\update.msu')`, including the `Get-ChildItem` form), and
+'\app\update.msu')`, including the `Get-ChildItem` form), a
+variable read back through `Get-Variable` however it was set
+(`Set-Variable a $env:SystemDrive; ri ((Get-Variable a).Value +
+'\app\update.msu')`, including the positional and `sv`/`gv`
+alias forms and `-ValueOnly`), the env: drive content
+(`ri ((Get-Content env:SystemDrive) + '\app\update.msu')`,
+including the `gc` alias form), and
 `ri ((Get-Location).Path + '\update.msu')` when a WORKDIR is
-known. A builder or scriptblock
+known. The standard aliases of every builder derive exactly
+like the full names (`rvpa`, `gl` and `pwd` for the current
+location, `gi`, `gci`, `gv`, `gc`), and a `Set-Location` or
+`cd` earlier in the same command moves the location those
+forms and plain relative paths resolve at. A builder or scriptblock
 payload that cannot be derived blocks a safe verdict, including
 an environment name with no fixed value, a user-profile
 SpecialFolder, `[IO.Path]::GetTempPath()` with no declared
 TMP/TEMP, `[IO.Directory]::GetCurrentDirectory()` or
 `[Environment]::CurrentDirectory` with no known WORKDIR, a
 function return value or prefix variable that cannot be
-derived, and `(Get-Location).Path` with no known WORKDIR. A
+derived, a `Get-Variable` value or `Get-Content` file content
+that cannot be derived, and `(Get-Location).Path` or its
+`gl`/`pwd` alias forms with no known WORKDIR. A
 read-only use such as `[IO.File]::Exists` over an underivable
 builder writes nothing and does not block a safe verdict. A PowerShell backtick
 escape inside a verb or argument is unescaped before judging, so
